@@ -52,7 +52,7 @@ impl Display for DisplayType<'_> {
             | Type::StringLiteral(_)
             | Type::BytesLiteral(_)
             | Type::EnumLiteral(_) => {
-                write!(f, "Literal[{representation}]")
+                write!(f, "typing.Literal[{representation}]")
             }
             _ => representation.fmt(f),
         }
@@ -84,7 +84,7 @@ impl Display for QualifiedDisplayType<'_> {
             Type::EnumLiteral(enum_literal) => {
                 write!(
                     f,
-                    "Literal[{}]",
+                    "typing.Literal[{}]",
                     self.qualified_representation(enum_literal.enum_class(self.db))
                 )
             }
