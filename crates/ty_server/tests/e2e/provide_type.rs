@@ -138,4 +138,36 @@ a
     Ok(())
 }
 
+#[test]
+fn provide_callable_type() -> anyhow::Result<()> {
+    let workspace_root = SystemPath::new("src");
+    let foo = SystemPath::new("src/foo.py");
+    let foo_content = "\
+def a() -> int:
+    return 1
+a()
+";
+
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(workspace_root, Some(ClientOptions::default()))?
+        .with_file(foo, foo_content)?
+        .enable_pull_diagnostics(true)
+        .build()?
+        .wait_until_workspaces_are_initialized()?;
+
+    server.open_text_document(foo, &foo_content, 1);
+    let provide_type_response = server.provide_type_request(
+        foo,
+        Range::new(
+            Position::new(2, 0),
+            Position::new(2, 1)
+        )
+    )?;
+
+    insta::assert_debug_snapshot!(provide_type_response);
+
+    Ok(())
+}
+
+
 

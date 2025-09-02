@@ -12,6 +12,7 @@ use ruff_db::parsed::parsed_module;
 use ruff_db::source::{line_index, source_text};
 use ruff_python_ast::AnyNodeRef;
 use serde::{Deserialize, Serialize};
+use ruff_python_ast::helpers::any_over_stmt;
 use ty_project::ProjectDatabase;
 use ty_python_semantic::types::Type;
 use ty_python_semantic::{HasType, SemanticModel};
@@ -73,7 +74,9 @@ impl BackgroundDocumentRequestHandler for ProvideTypeRequestHandler {
 
         let covering_node = ty_ide::find_node::covering_node(parsed.syntax().into(), range_offset);
         let model = SemanticModel::new(db, file);
-        let node = match covering_node.ancestors().find(|node| node.is_expression()) {
+        let mut ancestors = covering_node.ancestors().collect::<Vec<_>>();
+        ancestors.reverse();
+        let node = match ancestors.iter().find(|node| node.is_expression()) {
             None => return Ok(None),
             Some(node) => node,
         };
