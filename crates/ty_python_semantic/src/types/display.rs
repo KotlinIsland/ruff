@@ -1068,7 +1068,7 @@ struct DisplayLiteralGroup<'db> {
 
 impl Display for DisplayLiteralGroup<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("Literal[")?;
+        f.write_str("typing.Literal[")?;
         f.join(", ")
             .entries(self.literals.iter().map(|ty| ty.representation(self.db)))
             .finish()?;
