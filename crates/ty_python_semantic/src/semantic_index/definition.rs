@@ -7,9 +7,11 @@ use ruff_text_size::{Ranged, TextRange};
 
 use crate::Db;
 use crate::ast_node_ref::AstNodeRef;
+use crate::module_resolver::file_to_module;
 use crate::node_key::NodeKey;
 use crate::semantic_index::place::ScopedPlaceId;
-use crate::semantic_index::scope::{FileScopeId, ScopeId};
+use crate::semantic_index::scope::{FileScopeId, ScopeId, ScopeKind};
+use crate::semantic_index::semantic_index;
 use crate::semantic_index::symbol::ScopedSymbolId;
 use crate::unpack::{Unpack, UnpackPosition};
 
@@ -87,6 +89,49 @@ impl<'db> Definition<'db> {
             }
             _ => None,
         }
+    }
+
+    /// Returns the name of the item being defined, if applicable.
+    pub fn fully_qualified_name(self, db: &'db dyn Db) -> Option<String> {
+        let file = self.file(db);
+        let module = parsed_module(db, file).load(db);
+        let index = semantic_index(db, file);
+        let file_scope_id = self.file_scope(db);
+        let name = self.name(db)?;
+
+        let mut name_parts = vec![name];
+
+        // Skip itself
+        let ancestor_scopes = index.ancestor_scopes(file_scope_id);
+        for (ancestor_file_scope_id, ancestor_scope) in ancestor_scopes
+        {
+            let ancestor_scope_id = ancestor_file_scope_id.to_scope_id(db, file);
+            let node = ancestor_scope_id.node(db);
+
+            match ancestor_scope.kind() {
+                ScopeKind::Class => {
+                    if let Some(class_def) = node.as_class(&module) {
+                        name_parts.push(class_def.name.as_str().to_string());
+                    }
+                }
+                ScopeKind::Function => {
+                    if let Some(function_def) = node.as_function(&module) {
+                        name_parts.push(
+                            function_def.name.as_str().to_string()
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(module) = file_to_module(db, file) {
+            let module_name = module.name(db);
+            name_parts.push(module_name.as_str().to_string());
+        }
+
+        name_parts.reverse();
+        Some(name_parts.join("."))
     }
 
     /// Extract a docstring from this definition, if applicable.

@@ -6805,6 +6805,13 @@ impl<'db> BindingContext<'db> {
             BindingContext::Synthetic => None,
         }
     }
+
+    fn fully_qualified_name(self, db: &'db dyn Db) -> Option<String> {
+        match self {
+            BindingContext::Definition(definition) => definition.fully_qualified_name(db),
+            BindingContext::Synthetic => None,
+        }
+    }
 }
 
 /// A type variable that has been bound to a generic context, and which can be specialized to a

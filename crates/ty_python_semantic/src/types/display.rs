@@ -335,7 +335,7 @@ impl Display for DisplayRepresentation<'_> {
             }
             Type::TypeVar(bound_typevar) => {
                 f.write_str(bound_typevar.typevar(self.db).name(self.db))?;
-                if let Some(binding_context) = bound_typevar.binding_context(self.db).name(self.db)
+                if let Some(binding_context) = bound_typevar.binding_context(self.db).fully_qualified_name(self.db)
                 {
                     write!(f, "@{binding_context}")?;
                 }
