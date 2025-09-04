@@ -74,7 +74,9 @@ pub struct QualifiedDisplayType<'db> {
 impl Display for QualifiedDisplayType<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self.ty {
-            Type::ClassLiteral(literal) => f.write_str(&self.qualified_representation(*literal)),
+            Type::ClassLiteral(literal) =>  {
+                write!(f, "builtins.type[{}]", &self.qualified_representation(*literal))
+            },
             Type::NominalInstance(instance) => match instance.class(self.db) {
                 ClassType::NonGeneric(class) => f.write_str(&self.qualified_representation(class)),
                 ClassType::Generic(alias) => {
@@ -91,7 +93,7 @@ impl Display for QualifiedDisplayType<'_> {
             Type::GenericAlias(alias) => {
                 write!(
                     f,
-                    "<class '{}'>",
+                    "builtins.type[{}]>",
                     &self.qualified_representation(alias.origin(self.db))
                 )
             }
@@ -106,12 +108,12 @@ impl Display for QualifiedDisplayType<'_> {
             },
             Type::SubclassOf(subclass_of_ty) => match subclass_of_ty.subclass_of() {
                 SubclassOfInner::Class(ClassType::NonGeneric(class)) => {
-                    write!(f, "type[{}]", self.qualified_representation(class))
+                    write!(f, "builtins.type[{}]", self.qualified_representation(class))
                 }
                 SubclassOfInner::Class(ClassType::Generic(alias)) => {
                     write!(
                         f,
-                        "type[{}]",
+                        "builtins.type[{}]",
                         self.qualified_representation(alias.origin(self.db))
                     )
                 }
@@ -231,9 +233,9 @@ impl Display for DisplayRepresentation<'_> {
                 write!(f, "<module '{}'>", module.module(self.db).name(self.db))
             }
             Type::ClassLiteral(class) => {
-                write!(f, "<class '{}'>", class.name(self.db))
+                write!(f, "{}", class.name(self.db))
             }
-            Type::GenericAlias(generic) => write!(f, "<class '{}'>", generic.display(self.db)),
+            Type::GenericAlias(generic) => write!(f, "{}", generic.display(self.db)),
             Type::SubclassOf(subclass_of_ty) => match subclass_of_ty.subclass_of() {
                 SubclassOfInner::Class(ClassType::NonGeneric(class)) => {
                     write!(f, "type[{}]", class.name(self.db))
