@@ -152,10 +152,9 @@ impl QualifiedDisplayType<'_> {
                 }
                 ScopeKind::Function => {
                     if let Some(function_def) = node.as_function(&module_ast) {
-                        name_parts.push(format!(
-                            "<locals of function '{}'>",
-                            function_def.name.as_str()
-                        ));
+                        name_parts.push(
+                            function_def.name.as_str().to_string()
+                        );
                     }
                 }
                 _ => {}
