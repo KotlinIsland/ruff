@@ -5,6 +5,8 @@ expression: provide_type_response
 ---
 Some(
     ProvideTypeResponse {
-        ty: "foo.a.A",
+        tys: [
+            "foo.a.A",
+        ],
     },
 )

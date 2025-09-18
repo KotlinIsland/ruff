@@ -5,6 +5,8 @@ expression: provide_type_response
 ---
 Some(
     ProvideTypeResponse {
-        ty: "typing.Literal[1]",
+        tys: [
+            "typing.Literal[1]",
+        ],
     },
 )

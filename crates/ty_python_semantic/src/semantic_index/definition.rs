@@ -103,8 +103,7 @@ impl<'db> Definition<'db> {
 
         // Skip itself
         let ancestor_scopes = index.ancestor_scopes(file_scope_id);
-        for (ancestor_file_scope_id, ancestor_scope) in ancestor_scopes
-        {
+        for (ancestor_file_scope_id, ancestor_scope) in ancestor_scopes {
             let ancestor_scope_id = ancestor_file_scope_id.to_scope_id(db, file);
             let node = ancestor_scope_id.node(db);
 
@@ -116,9 +115,7 @@ impl<'db> Definition<'db> {
                 }
                 ScopeKind::Function => {
                     if let Some(function_def) = node.as_function(&module) {
-                        name_parts.push(
-                            function_def.name.as_str().to_string()
-                        );
+                        name_parts.push(function_def.name.as_str().to_string());
                     }
                 }
                 _ => {}

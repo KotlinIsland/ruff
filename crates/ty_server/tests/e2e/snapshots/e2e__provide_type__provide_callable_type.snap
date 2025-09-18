@@ -5,6 +5,8 @@ expression: provide_type_response
 ---
 Some(
     ProvideTypeResponse {
-        ty: "def a() -> int",
+        tys: [
+            "def foo.a() -> builtins.int",
+        ],
     },
 )
