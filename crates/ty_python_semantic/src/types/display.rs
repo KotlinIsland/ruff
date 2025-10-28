@@ -127,7 +127,7 @@ impl<'db> Type<'db> {
             ty: self,
             db,
             generic_context: None,
-            settings: self
+            settings: self,
         }
     }
 
