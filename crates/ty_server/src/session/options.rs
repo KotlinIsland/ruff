@@ -123,6 +123,12 @@ impl ClientOptions {
     }
 
     #[must_use]
+    pub fn with_experimental_auto_import(mut self, enabled: bool) -> Self {
+        self.global.experimental.get_or_insert_default().auto_import = Some(enabled);
+        self
+    }
+
+    #[must_use]
     pub fn with_unknown(mut self, unknown: HashMap<String, Value>) -> Self {
         self.unknown = unknown;
         self
@@ -148,7 +154,8 @@ impl GlobalOptions {
         let experimental = self
             .experimental
             .map(|experimental| ExperimentalSettings {
-                rename: experimental.rename.unwrap_or(true),
+                rename: experimental.rename.unwrap_or(false),
+                auto_import: experimental.auto_import.unwrap_or(false),
             })
             .unwrap_or_default();
 
@@ -237,12 +244,14 @@ impl WorkspaceOptions {
 #[serde(rename_all = "camelCase")]
 struct InlayHintOptions {
     variable_types: Option<bool>,
+    call_argument_names: Option<bool>,
 }
 
 impl InlayHintOptions {
     fn into_settings(self) -> InlayHintSettings {
         InlayHintSettings {
-            variable_types: self.variable_types.unwrap_or_default(),
+            variable_types: self.variable_types.unwrap_or(true),
+            call_argument_names: self.call_argument_names.unwrap_or(true),
         }
     }
 }
@@ -291,6 +300,12 @@ impl Combine for DiagnosticMode {
 pub(crate) struct Experimental {
     /// Whether to enable the experimental symbol rename feature.
     pub(crate) rename: Option<bool>,
+    /// Whether to enable the experimental "auto-import" feature.
+    ///
+    /// At time of writing (2025-08-29), this feature is still
+    /// under active development. It may not work right or may be
+    /// incomplete.
+    pub(crate) auto_import: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

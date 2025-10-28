@@ -10,6 +10,8 @@ use lsp_types::{
 
 use crate::PositionEncoding;
 use crate::session::GlobalSettings;
+use lsp_types as types;
+use std::str::FromStr;
 
 bitflags::bitflags! {
     /// Represents the resolved client capabilities for the language server.
@@ -30,9 +32,40 @@ bitflags::bitflags! {
         const HIERARCHICAL_DOCUMENT_SYMBOL_SUPPORT = 1 << 10;
         const WORK_DONE_PROGRESS = 1 << 11;
         const FILE_WATCHER_SUPPORT = 1 << 12;
-        const DIAGNOSTIC_DYNAMIC_REGISTRATION = 1 << 13;
-        const WORKSPACE_CONFIGURATION = 1 << 14;
-        const RENAME_DYNAMIC_REGISTRATION = 1 << 15;
+        const RELATIVE_FILE_WATCHER_SUPPORT = 1 << 13;
+        const DIAGNOSTIC_DYNAMIC_REGISTRATION = 1 << 14;
+        const WORKSPACE_CONFIGURATION = 1 << 15;
+        const RENAME_DYNAMIC_REGISTRATION = 1 << 16;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SupportedCommand {
+    Debug,
+}
+
+impl SupportedCommand {
+    /// Returns the identifier of the command.
+    const fn identifier(self) -> &'static str {
+        match self {
+            SupportedCommand::Debug => "ty.printDebugInformation",
+        }
+    }
+
+    /// Returns all the commands that the server currently supports.
+    const fn all() -> [SupportedCommand; 1] {
+        [SupportedCommand::Debug]
+    }
+}
+
+impl FromStr for SupportedCommand {
+    type Err = anyhow::Error;
+
+    fn from_str(name: &str) -> anyhow::Result<Self, Self::Err> {
+        Ok(match name {
+            "ty.printDebugInformation" => Self::Debug,
+            _ => return Err(anyhow::anyhow!("Invalid command `{name}`")),
+        })
     }
 }
 
@@ -107,6 +140,14 @@ impl ResolvedClientCapabilities {
         self.contains(Self::FILE_WATCHER_SUPPORT)
     }
 
+    /// Returns `true` if the client supports relative file watcher capabilities.
+    ///
+    /// This permits specifying a "base uri" that a glob is interpreted
+    /// relative to.
+    pub(crate) const fn supports_relative_file_watcher(self) -> bool {
+        self.contains(Self::RELATIVE_FILE_WATCHER_SUPPORT)
+    }
+
     /// Returns `true` if the client supports dynamic registration for diagnostic capabilities.
     pub(crate) const fn supports_diagnostic_dynamic_registration(self) -> bool {
         self.contains(Self::DIAGNOSTIC_DYNAMIC_REGISTRATION)
@@ -144,11 +185,15 @@ impl ResolvedClientCapabilities {
             flags |= Self::INLAY_HINT_REFRESH;
         }
 
-        if workspace
-            .and_then(|workspace| workspace.did_change_watched_files?.dynamic_registration)
-            .unwrap_or_default()
+        if let Some(capabilities) =
+            workspace.and_then(|workspace| workspace.did_change_watched_files.as_ref())
         {
-            flags |= Self::FILE_WATCHER_SUPPORT;
+            if capabilities.dynamic_registration == Some(true) {
+                flags |= Self::FILE_WATCHER_SUPPORT;
+            }
+            if capabilities.relative_pattern_support == Some(true) {
+                flags |= Self::RELATIVE_FILE_WATCHER_SUPPORT;
+            }
         }
 
         if text_document.is_some_and(|text_document| text_document.diagnostic.is_some()) {
@@ -306,6 +351,15 @@ pub(crate) fn server_capabilities(
 
     ServerCapabilities {
         position_encoding: Some(position_encoding.into()),
+        execute_command_provider: Some(types::ExecuteCommandOptions {
+            commands: SupportedCommand::all()
+                .map(|command| command.identifier().to_string())
+                .to_vec(),
+            work_done_progress_options: WorkDoneProgressOptions {
+                work_done_progress: Some(false),
+            },
+        }),
+
         diagnostic_provider,
         text_document_sync: Some(TextDocumentSyncCapability::Options(
             TextDocumentSyncOptions {

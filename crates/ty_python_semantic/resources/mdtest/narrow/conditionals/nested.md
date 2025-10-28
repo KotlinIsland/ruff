@@ -240,6 +240,28 @@ def f(x: str | None):
 
     # When there is a reassignment, any narrowing constraints on the place are invalidated in lazy scopes.
     x = None
+
+def f(x: str | None):
+    def _():
+        if x is not None:
+            def closure():
+                reveal_type(x)  # revealed: str | None
+    x = None
+
+def f(x: str | None):
+    def _(x: str | None):
+        if x is not None:
+            def closure():
+                reveal_type(x)  # revealed: str
+    x = None
+
+def f(x: str | None):
+    class C:
+        def _():
+            if x is not None:
+                def closure():
+                    reveal_type(x)  # revealed: str
+        x = None  # This assignment is not visible in the inner lazy scope, so narrowing is still valid.
 ```
 
 If a variable defined in a private scope is never reassigned, narrowing remains in effect in the
@@ -256,6 +278,12 @@ def f(const: str | None):
             reveal_type(const)  # revealed: str
 
         [reveal_type(const) for _ in range(1)]  # revealed: str
+
+def f(const: str | None):
+    def _():
+        if const is not None:
+            def closure():
+                reveal_type(const)  # revealed: str
 ```
 
 And even if there is an attribute or subscript assignment to the variable, narrowing of the variable
@@ -282,13 +310,13 @@ no longer valid in the inner lazy scope.
 def f(l: list[str | None]):
     if l[0] is not None:
         def _():
-            reveal_type(l[0])  # revealed: str | None
+            reveal_type(l[0])  # revealed: str | None | Unknown
         l = [None]
 
 def f(l: list[str | None]):
     l[0] = "a"
     def _():
-        reveal_type(l[0])  # revealed: str | None
+        reveal_type(l[0])  # revealed: str | None | Unknown
     l = [None]
 
 def f(l: list[str | None]):
@@ -296,8 +324,7 @@ def f(l: list[str | None]):
     def _():
         l: list[str | None] = [None]
         def _():
-            # TODO: should be `str | None`
-            reveal_type(l[0])  # revealed: Unknown
+            reveal_type(l[0])  # revealed: str | None
 
     def _():
         def _():
