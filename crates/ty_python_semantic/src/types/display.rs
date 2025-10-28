@@ -1,11 +1,11 @@
 //! Display implementations for types.
 
-use std::fmt::{self, Display, Formatter, Write};
-
 use ruff_db::display::FormatterJoinExtension;
 use ruff_python_ast::str::{Quote, TripleQuotes};
 use ruff_python_literal::escape::AsciiEscape;
 use ruff_text_size::{TextRange, TextSize};
+use salsa::Setter;
+use std::fmt::{self, Display, Formatter, Write};
 
 use crate::Db;
 use crate::module_resolver::file_to_module;
@@ -18,7 +18,7 @@ use crate::types::tuple::TupleSpec;
 use crate::types::{
     BoundTypeVarInstance, CallableType, IntersectionType, KnownBoundMethodType, KnownClass,
     MaterializationKind, Protocol, ProtocolInstanceType, StringLiteralType, SubclassOfInner, Type,
-    UnionType, WrapperDescriptorKind,
+    TypeVarBoundOrConstraints, UnionType, WrapperDescriptorKind,
 };
 use ruff_db::parsed::parsed_module;
 
@@ -127,6 +127,7 @@ impl<'db> Type<'db> {
             ty: self,
             db,
             generic_context: None,
+            settings: self
         }
     }
 
@@ -187,7 +188,8 @@ impl fmt::Debug for DisplayType<'_> {
 pub struct QualifiedDisplayType<'db> {
     ty: &'db Type<'db>,
     db: &'db dyn Db,
-    generic_context: Option<&'db crate::types::generics::GenericContext<'db>>,
+    generic_context: Option<&'db GenericContext<'db>>,
+    settings: DisplaySettings,
 }
 
 impl Display for QualifiedDisplayType<'_> {
@@ -198,7 +200,11 @@ impl Display for QualifiedDisplayType<'_> {
             | Type::BooleanLiteral(_)
             | Type::StringLiteral(_)
             | Type::BytesLiteral(_) => {
-                write!(f, "typing.Literal[{}]", self.ty.representation(self.db))
+                write!(
+                    f,
+                    "typing.Literal[{}]",
+                    self.ty.representation(self.db, self.settings)
+                )
             }
             // Enum literal: qualify the enum class in the literal
             Type::EnumLiteral(enum_literal) => {
@@ -377,7 +383,7 @@ impl Display for QualifiedDisplayType<'_> {
                 SubclassOfInner::Dynamic(_) => self.ty.display(self.db).fmt(f),
             },
             // TypedDict prints defining class fully-qualified
-            Type::TypedDict(typed_dict) => match typed_dict.defining_class(self.db) {
+            Type::TypedDict(typed_dict) => match typed_dict.defining_class() {
                 ClassType::NonGeneric(class) => f.write_str(&self.qualified_representation(class)),
                 ClassType::Generic(alias) => {
                     f.write_str(&self.qualified_representation(alias.origin(self.db)))
@@ -483,7 +489,6 @@ impl Display for QualifiedDisplayType<'_> {
                         let needs_paren = matches!(
                             ty,
                             Type::Callable(_)
-                                | Type::MethodWrapper(_)
                                 | Type::FunctionLiteral(_)
                                 | Type::BoundMethod(_)
                                 | Type::Union(_)
@@ -520,7 +525,7 @@ impl QualifiedDisplayType<'_> {
         let index = semantic_index(self.db, file);
         let file_scope_id = body_scope.file_scope_id(self.db);
 
-        let mut name_parts = vec![self.ty.representation(self.db).to_string()];
+        let mut name_parts = vec![self.ty.representation(self.db, self.settings).to_string()];
 
         // Skip itself
         for (ancestor_file_scope_id, ancestor_scope) in index.ancestor_scopes(file_scope_id).skip(1)
@@ -530,12 +535,12 @@ impl QualifiedDisplayType<'_> {
 
             match ancestor_scope.kind() {
                 ScopeKind::Class => {
-                    if let Some(class_def) = node.as_class(&module_ast) {
+                    if let Some(class_def) = node.as_class() {
                         name_parts.push(class_def.name.as_str().to_string());
                     }
                 }
                 ScopeKind::Function => {
-                    if let Some(function_def) = node.as_function(&module_ast) {
+                    if let Some(function_def) = node.as_function() {
                         name_parts.push(function_def.name.as_str().to_string());
                     }
                 }
@@ -687,11 +692,9 @@ impl Display for DisplayRepresentation<'_> {
             Type::ModuleLiteral(module) => {
                 write!(f, "<module '{}'>", module.module(self.db).name(self.db))
             }
-            Type::ClassLiteral(class) => write!(
-                f,
-                "{}",
-                class.display_with(self.db, self.settings)
-            ),
+            Type::ClassLiteral(class) => {
+                write!(f, "{}", class.display_with(self.db, self.settings))
+            }
             Type::GenericAlias(generic) => write!(
                 f,
                 "{}",
@@ -1198,7 +1201,7 @@ impl Display for DisplayQualifiedGenericContext<'_> {
 
         let non_implicit_variables: Vec<_> = variables
             .iter()
-            .filter(|bound_typevar| !bound_typevar.typevar(self.db).is_implicit(self.db))
+            .filter(|bound_typevar| !bound_typevar.typevar(self.db).is_self(self.db))
             .collect();
 
         if non_implicit_variables.is_empty() {
@@ -1219,7 +1222,7 @@ impl Display for DisplayQualifiedGenericContext<'_> {
                 }
                 Some(TypeVarBoundOrConstraints::Constraints(constraints)) => {
                     f.write_str(": (")?;
-                    for (cidx, constraint) in constraints.iter(self.db).enumerate() {
+                    for (cidx, constraint) in constraints.elements(self.db).iter().enumerate() {
                         if cidx > 0 {
                             f.write_str(", ")?;
                         }
@@ -1229,7 +1232,7 @@ impl Display for DisplayQualifiedGenericContext<'_> {
                 }
                 None => {}
             }
-            if let Some(default_type) = bound_typevar.default_ty(self.db) {
+            if let Some(default_type) = bound_typevar.default_type(self.db) {
                 write!(f, " = {}", default_type.qualified_display(self.db))?;
             }
         }
@@ -1419,6 +1422,7 @@ impl Display for DisplayCallableType<'_> {
                 let type_parameters = DisplayOptionalGenericContext {
                     generic_context: signature.generic_context.as_ref(),
                     db: self.db,
+                    settings: self.settings,
                 };
 
                 write!(
@@ -2488,7 +2492,7 @@ mod tests {
             // Variadic homogeneous tuple: builtins.tuple[int, ...]
             let t_var = Type::tuple(TupleType::new(
                 &db,
-                TupleSpec::homogeneous(KnownClass::Int.to_instance(&db)),
+                &TupleSpec::homogeneous(KnownClass::Int.to_instance(&db)),
             ));
             assert_eq!(
                 t_var.qualified_display(&db).to_string(),
