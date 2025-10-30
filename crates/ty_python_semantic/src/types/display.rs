@@ -26,8 +26,7 @@ use crate::types::visitor::TypeVisitor;
 use crate::types::{
     BoundTypeVarIdentity, CallableType, IntersectionType, KnownBoundMethodType, KnownClass,
     MaterializationKind, Protocol, ProtocolInstanceType, StringLiteralType, SubclassOfInner, Type,
-    UnionType, WrapperDescriptorKind, visitor,
-    TypeVarBoundOrConstraints,
+    TypeVarBoundOrConstraints, UnionType, WrapperDescriptorKind, visitor,
 };
 use ruff_db::parsed::parsed_module;
 
@@ -41,6 +40,8 @@ pub struct DisplaySettings<'db> {
     pub qualified: Rc<FxHashMap<&'db str, QualificationLevel>>,
     /// Whether long unions and literals are displayed in full
     pub preserve_full_unions: bool,
+    /// Whether to fully qualify every name
+    pub fully_qualified: bool,
 }
 
 impl<'db> DisplaySettings<'db> {
@@ -98,6 +99,24 @@ impl<'db> DisplaySettings<'db> {
                     .collect(),
             ),
             ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn fully_qualified(&self) -> Self {
+        Self {
+            fully_qualified: true,
+            ..self.clone()
+        }
+    }
+
+    /// Returns a new `DisplaySettings` with `fully_qualified` set to false,
+    /// keeping all other settings unchanged.
+    #[must_use]
+    pub fn not_fully_qualified(&self) -> Self {
+        Self {
+            fully_qualified: false,
+            ..self.clone()
         }
     }
 }
@@ -248,6 +267,17 @@ pub struct DisplayType<'db> {
 
 impl Display for DisplayType<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if self.settings.fully_qualified {
+            // Use qualified display when fully_qualified is set
+            let qualified = QualifiedDisplayType {
+                ty: &self.ty,
+                db: self.db,
+                generic_context: None,
+                settings: &self.settings,
+            };
+            return qualified.fmt(f);
+        }
+
         let representation = self.ty.representation(self.db, self.settings.clone());
         match self.ty {
             Type::IntLiteral(_)
@@ -268,16 +298,22 @@ impl fmt::Debug for DisplayType<'_> {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 pub struct QualifiedDisplayType<'db> {
     ty: &'db Type<'db>,
     db: &'db dyn Db,
     generic_context: Option<&'db GenericContext<'db>>,
-    settings: DisplaySettings,
+    settings: &'db DisplaySettings<'db>,
 }
 
 impl Display for QualifiedDisplayType<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_internal(f)
+    }
+}
+
+impl QualifiedDisplayType<'_> {
+    fn fmt_internal(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self.ty {
             // Fully-qualified literal types use typing.Literal
             Type::IntLiteral(_)
@@ -287,7 +323,7 @@ impl Display for QualifiedDisplayType<'_> {
                 write!(
                     f,
                     "typing.Literal[{}]",
-                    self.ty.representation(self.db, self.settings)
+                    self.ty.representation(self.db, DisplaySettings::default())
                 )
             }
             // Enum literal: qualify the enum class in the literal
@@ -295,7 +331,8 @@ impl Display for QualifiedDisplayType<'_> {
                 write!(
                     f,
                     "typing.Literal[{}.{name}]",
-                    self.qualified_representation(enum_literal.enum_class(self.db)),
+                    self.clone()
+                        .qualified_representation(enum_literal.enum_class(self.db)),
                     name = enum_literal.name(self.db)
                 )
             }
@@ -304,7 +341,7 @@ impl Display for QualifiedDisplayType<'_> {
                 write!(
                     f,
                     "builtins.type[{}]",
-                    &self.qualified_representation(*literal)
+                    self.qualified_representation(*literal)
                 )
             }
             // Functions: qualify the function name with its module and render signature with qualified types
@@ -344,35 +381,38 @@ impl Display for QualifiedDisplayType<'_> {
                             if let Some(name) = param.display_name() {
                                 f.write_str(&name)?;
                                 if let Some(annotated_type) = param.annotated_type() {
-                                    write!(
-                                        f,
-                                        ": {}",
-                                        annotated_type.qualified_display_in_context(
-                                            self.db,
-                                            signature.generic_context.as_ref()
-                                        )
-                                    )?;
+                                    let qualified = QualifiedDisplayType {
+                                        ty: &annotated_type,
+                                        db: self.db,
+                                        generic_context: signature.generic_context.as_ref(),
+                                        settings: self.settings,
+                                    };
+                                    write!(f, ": {}", qualified)?;
                                 }
                             } else if let Some(ty) = param.annotated_type() {
-                                ty.qualified_display_in_context(
-                                    self.db,
-                                    signature.generic_context.as_ref(),
-                                )
-                                .fmt(f)?;
+                                let qualified = QualifiedDisplayType {
+                                    ty: &ty,
+                                    db: self.db,
+                                    generic_context: signature.generic_context.as_ref(),
+                                    settings: self.settings,
+                                };
+                                qualified.fmt(f)?;
                             }
                         }
                         f.write_str(") -> ")?;
                         if let Some(ret) = signature.return_ty {
-                            ret.qualified_display_in_context(
-                                self.db,
-                                signature.generic_context.as_ref(),
-                            )
-                            .fmt(f)
+                            let qualified = QualifiedDisplayType {
+                                ty: &ret,
+                                db: self.db,
+                                generic_context: signature.generic_context.as_ref(),
+                                settings: self.settings,
+                            };
+                            qualified.fmt(f)
                         } else {
                             f.write_str("Unknown")
                         }
                     }
-                    _ => self.ty.display(self.db).fmt(f),
+                    _ => self.ty.display_with(self.db, self.settings.clone()).fmt(f),
                 }
             }
             // Nominal instances print fully-qualified class names, with tuple specialization handled
@@ -389,7 +429,9 @@ impl Display for QualifiedDisplayType<'_> {
                                 TupleSpec::Fixed(fixed) => {
                                     let mut join = f.join(", ");
                                     for elem in fixed.elements_slice() {
-                                        join.entry(&elem.qualified_display(self.db));
+                                        join.entry(
+                                            &elem.display_with(self.db, self.settings.clone()),
+                                        );
                                     }
                                     join.finish()?;
                                 }
@@ -397,7 +439,9 @@ impl Display for QualifiedDisplayType<'_> {
                                     if !var.prefix.is_empty() {
                                         let mut join = f.join(", ");
                                         for elem in var.prefix.iter() {
-                                            join.entry(&elem.qualified_display(self.db));
+                                            join.entry(
+                                                &elem.display_with(self.db, self.settings.clone()),
+                                            );
                                         }
                                         join.finish()?;
                                         f.write_str(", ")?;
@@ -406,7 +450,9 @@ impl Display for QualifiedDisplayType<'_> {
                                         f.write_str("*builtins.tuple[")?;
                                     }
                                     // variable element
-                                    var.variable.qualified_display(self.db).fmt(f)?;
+                                    var.variable
+                                        .display_with(self.db, self.settings.clone())
+                                        .fmt(f)?;
                                     f.write_str(", ...")?;
                                     if !var.prefix.is_empty() || !var.suffix.is_empty() {
                                         f.write_str("]")?;
@@ -415,7 +461,9 @@ impl Display for QualifiedDisplayType<'_> {
                                         f.write_str(", ")?;
                                         let mut join = f.join(", ");
                                         for elem in var.suffix.iter() {
-                                            join.entry(&elem.qualified_display(self.db));
+                                            join.entry(
+                                                &elem.display_with(self.db, self.settings.clone()),
+                                            );
                                         }
                                         join.finish()?;
                                     }
@@ -424,13 +472,34 @@ impl Display for QualifiedDisplayType<'_> {
                             return f.write_str("]");
                         }
                         // Fallback to qualified class name if no specialization
-                        f.write_str(&self.qualified_representation(alias.origin(self.db)))
+                        write!(
+                            f,
+                            "{}",
+                            self.qualified_representation(alias.origin(self.db))
+                        )
                     }
                     (ClassType::NonGeneric(class), _) => {
-                        f.write_str(&self.qualified_representation(class))
+                        write!(f, "{}", self.qualified_representation(class))
                     }
                     (ClassType::Generic(alias), _) => {
-                        f.write_str(&self.qualified_representation(alias.origin(self.db)))
+                        // Show both the qualified class name and its specialization
+                        write!(
+                            f,
+                            "{}",
+                            self.qualified_representation(alias.origin(self.db))
+                        )?;
+
+                        // Add the specialization (type parameters)
+                        let spec = alias.specialization(self.db);
+                        write!(
+                            f,
+                            "{}",
+                            spec.display_short(
+                                self.db,
+                                TupleSpecialization::No,
+                                self.settings.clone()
+                            )
+                        )
                     }
                 }
             }
@@ -439,18 +508,24 @@ impl Display for QualifiedDisplayType<'_> {
                 write!(
                     f,
                     "builtins.type[{}]",
-                    &self.qualified_representation(alias.origin(self.db))
+                    self.qualified_representation(alias.origin(self.db))
                 )
             }
             // Protocol instances from classes use fully-qualified names; synthesized fall back
             Type::ProtocolInstance(protocol) => match protocol.inner {
                 Protocol::FromClass(ClassType::NonGeneric(class)) => {
-                    f.write_str(&self.qualified_representation(class))
+                    write!(f, "{}", self.qualified_representation(class))
                 }
                 Protocol::FromClass(ClassType::Generic(alias)) => {
-                    f.write_str(&self.qualified_representation(alias.origin(self.db)))
+                    write!(
+                        f,
+                        "{}",
+                        self.qualified_representation(alias.origin(self.db))
+                    )
                 }
-                Protocol::Synthesized(_) => self.ty.display(self.db).fmt(f),
+                Protocol::Synthesized(_) => {
+                    self.ty.display_with(self.db, self.settings.clone()).fmt(f)
+                }
             },
             // SubclassOf prints type[Qualified]
             Type::SubclassOf(subclass_of_ty) => match subclass_of_ty.subclass_of() {
@@ -464,13 +539,21 @@ impl Display for QualifiedDisplayType<'_> {
                         self.qualified_representation(alias.origin(self.db))
                     )
                 }
-                SubclassOfInner::Dynamic(_) => self.ty.display(self.db).fmt(f),
+                SubclassOfInner::Dynamic(_) => {
+                    self.ty.display_with(self.db, self.settings.clone()).fmt(f)
+                }
             },
             // TypedDict prints defining class fully-qualified
             Type::TypedDict(typed_dict) => match typed_dict.defining_class() {
-                ClassType::NonGeneric(class) => f.write_str(&self.qualified_representation(class)),
+                ClassType::NonGeneric(class) => {
+                    write!(f, "{}", self.qualified_representation(class))
+                }
                 ClassType::Generic(alias) => {
-                    f.write_str(&self.qualified_representation(alias.origin(self.db)))
+                    write!(
+                        f,
+                        "{}",
+                        self.qualified_representation(alias.origin(self.db))
+                    )
                 }
             },
             // Callable: display generic params (if any) and then parameters/return with qualified types
@@ -497,35 +580,38 @@ impl Display for QualifiedDisplayType<'_> {
                             if let Some(name) = param.display_name() {
                                 f.write_str(&name)?;
                                 if let Some(annotated_type) = param.annotated_type() {
-                                    write!(
-                                        f,
-                                        ": {}",
-                                        annotated_type.qualified_display_in_context(
-                                            self.db,
-                                            signature.generic_context.as_ref()
-                                        )
-                                    )?;
+                                    let qualified = QualifiedDisplayType {
+                                        ty: &annotated_type,
+                                        db: self.db,
+                                        generic_context: signature.generic_context.as_ref(),
+                                        settings: self.settings,
+                                    };
+                                    write!(f, ": {}", qualified)?;
                                 }
                             } else if let Some(ty) = param.annotated_type() {
-                                ty.qualified_display_in_context(
-                                    self.db,
-                                    signature.generic_context.as_ref(),
-                                )
-                                .fmt(f)?;
+                                let qualified = QualifiedDisplayType {
+                                    ty: &ty,
+                                    db: self.db,
+                                    generic_context: signature.generic_context.as_ref(),
+                                    settings: self.settings,
+                                };
+                                qualified.fmt(f)?;
                             }
                         }
                         f.write_str(") -> ")?;
                         if let Some(ret) = signature.return_ty {
-                            ret.qualified_display_in_context(
-                                self.db,
-                                signature.generic_context.as_ref(),
-                            )
-                            .fmt(f)
+                            let qualified = QualifiedDisplayType {
+                                ty: &ret,
+                                db: self.db,
+                                generic_context: signature.generic_context.as_ref(),
+                                settings: self.settings,
+                            };
+                            qualified.fmt(f)
                         } else {
                             f.write_str("Unknown")
                         }
                     }
-                    _ => self.ty.display(self.db).fmt(f),
+                    _ => self.ty.display_with(self.db, self.settings.clone()).fmt(f),
                 }
             }
             // Type variables: show name; append @fully_qualified_context unless it is part of the current generic context
@@ -534,7 +620,7 @@ impl Display for QualifiedDisplayType<'_> {
                 let show_context = match self.generic_context {
                     Some(generic) => {
                         let vars = generic.variables(self.db);
-                        !vars.iter().any(|&v| v == *bound_typevar)
+                        !vars.into_iter().any(|v| v == *bound_typevar)
                     }
                     None => true,
                 };
@@ -550,11 +636,40 @@ impl Display for QualifiedDisplayType<'_> {
             }
             // Union: print elements with qualified display and join with " | "
             Type::Union(union) => {
-                let mut join = f.join(" | ");
-                for elem in union.elements(self.db) {
-                    join.entry(&elem.qualified_display(self.db));
+                let elements = union.elements(self.db);
+
+                // Check if all elements are literal types
+                let all_literals = elements.iter().all(|elem| {
+                    matches!(
+                        elem,
+                        Type::IntLiteral(_)
+                            | Type::BooleanLiteral(_)
+                            | Type::StringLiteral(_)
+                            | Type::BytesLiteral(_)
+                    )
+                });
+
+                if all_literals && !elements.is_empty() {
+                    // Combine all literals into a single typing.Literal[...]
+                    f.write_str("typing.Literal[")?;
+                    let mut first = true;
+                    for elem in elements {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        first = false;
+                        elem.representation(self.db, DisplaySettings::default())
+                            .fmt(f)?;
+                    }
+                    f.write_str("]")
+                } else {
+                    // Regular union display
+                    let mut join = f.join(" | ");
+                    for elem in elements {
+                        join.entry(&elem.display_with(self.db, self.settings.clone()));
+                    }
+                    join.finish()
                 }
-                join.finish()
             }
             // Intersection: print elements with qualified display and join with " & ", using `~` for negation
             Type::Intersection(intersection) => {
@@ -580,10 +695,10 @@ impl Display for QualifiedDisplayType<'_> {
 
                         if needs_paren {
                             f.write_str("(")?;
-                            ty.qualified_display(db).fmt(f)?;
+                            ty.display_with(db, self.settings.clone()).fmt(f)?;
                             f.write_str(")")
                         } else {
-                            ty.qualified_display(db).fmt(f)
+                            ty.display_with(db, self.settings.clone()).fmt(f)
                         }
                     };
 
@@ -595,21 +710,195 @@ impl Display for QualifiedDisplayType<'_> {
                 }
                 Ok(())
             }
-            // For other types, fall back to standard display
-            _ => self.ty.display(self.db).fmt(f),
+            // Dynamic types don't have a qualified form, just display them normally
+            Type::Dynamic(dynamic) => dynamic.fmt(f),
+            // Never type
+            Type::Never => f.write_str("typing.Never"),
+            // Bound method - display with qualified instance type and function name
+            Type::BoundMethod(bound_method) => {
+                let function = bound_method.function(self.db);
+                let self_ty = bound_method.self_instance(self.db);
+                let typing_self_ty = bound_method.typing_self_type(self.db);
+
+                match function.signature(self.db).overloads.as_slice() {
+                    [signature] => {
+                        let type_parameters = DisplayOptionalQualifiedGenericContext {
+                            generic_context: signature.generic_context.as_ref(),
+                            db: self.db,
+                        };
+
+                        // Qualify the module and function name
+                        let file = function.file(self.db);
+                        let module_prefix = if let Some(module) = file_to_module(self.db, file) {
+                            format!("{}.", module.name(self.db).as_str())
+                        } else {
+                            String::new()
+                        };
+
+                        write!(
+                            f,
+                            "bound method {instance}.{module}{method}{type_parameters}",
+                            instance = self_ty.display_with(self.db, self.settings.clone()),
+                            module = module_prefix,
+                            method = function.name(self.db),
+                            type_parameters = type_parameters,
+                        )?;
+
+                        // Parameters with qualified types
+                        f.write_str("(")?;
+                        let mut first = true;
+                        for param in signature.parameters() {
+                            if !first {
+                                f.write_str(", ")?;
+                            }
+                            first = false;
+                            if let Some(name) = param.display_name() {
+                                f.write_str(&name)?;
+                                if let Some(annotated_type) = param.annotated_type() {
+                                    let qualified = QualifiedDisplayType {
+                                        ty: &annotated_type,
+                                        db: self.db,
+                                        generic_context: signature.generic_context.as_ref(),
+                                        settings: self.settings,
+                                    };
+                                    write!(f, ": {}", qualified)?;
+                                }
+                            } else if let Some(ty) = param.annotated_type() {
+                                let qualified = QualifiedDisplayType {
+                                    ty: &ty,
+                                    db: self.db,
+                                    generic_context: signature.generic_context.as_ref(),
+                                    settings: self.settings,
+                                };
+                                qualified.fmt(f)?;
+                            }
+                        }
+                        f.write_str(") -> ")?;
+                        if let Some(ret) = signature
+                            .bind_self(self.db, Some(typing_self_ty))
+                            .return_ty
+                        {
+                            let qualified = QualifiedDisplayType {
+                                ty: &ret,
+                                db: self.db,
+                                generic_context: signature.generic_context.as_ref(),
+                                settings: self.settings,
+                            };
+                            qualified.fmt(f)
+                        } else {
+                            f.write_str("Unknown")
+                        }
+                    }
+                    _ => {
+                        // Multiple overloads not yet implemented
+                        f.write_str("@TODO: overloaded bound method")
+                    }
+                }
+            }
+            // Known bound methods and wrapper descriptors - display as their callable signature
+            Type::KnownBoundMethod(method) => {
+                let signatures = method.signatures(self.db);
+                let callable = CallableType::new(
+                    self.db,
+                    CallableSignature::from_overloads(signatures),
+                    false,
+                );
+                Type::Callable(callable)
+                    .display_with(self.db, self.settings.clone())
+                    .fmt(f)
+            }
+            Type::WrapperDescriptor(wrapper_descriptor) => {
+                let signatures = wrapper_descriptor.signatures(self.db);
+                let callable = CallableType::new(
+                    self.db,
+                    CallableSignature::from_overloads(signatures),
+                    false,
+                );
+                Type::Callable(callable)
+                    .display_with(self.db, self.settings.clone())
+                    .fmt(f)
+            }
+            // Dataclass decorators - TODO: display as their callable signature
+            // DataclassTransformer - display as a callable that takes a function
+            Type::DataclassDecorator(_) => {
+                // TODO: display as callable signature once we implement callable conversion
+                write!(f, "(builtins.type) -> builtins.type")
+            }
+            Type::DataclassTransformer(_) => {
+                write!(f, "(builtins.object) -> Unknown")
+            }
+            // Module literals - qualify with module name
+            Type::ModuleLiteral(module) => {
+                write!(f, "<module '{}'>", module.module(self.db).name(self.db))
+            }
+            // Special forms (like TypeVar, ParamSpec, Annotated) - these have fixed qualified names
+            Type::SpecialForm(special_form) => {
+                // SpecialFormType::Display already includes the module prefix (typing.* or ty_extensions.*)
+                special_form.fmt(f)
+            }
+            // Known instances (like Ellipsis, TypeAliasType) - these have fixed qualified names
+            Type::KnownInstance(known_instance) => {
+                write!(f, "{}", known_instance.repr(self.db))
+            }
+            // Property instances
+            Type::PropertyInstance(_) => f.write_str("property"),
+            // Always truthy/falsy
+            Type::AlwaysTruthy => f.write_str("AlwaysTruthy"),
+            Type::AlwaysFalsy => f.write_str("AlwaysFalsy"),
+            // Literal string
+            Type::LiteralString => f.write_str("typing.LiteralString"),
+            // Bound super
+            Type::BoundSuper(bound_super) => {
+                write!(
+                    f,
+                    "<super: {pivot}, {owner}>",
+                    pivot = Type::from(bound_super.pivot_class(self.db))
+                        .display_with(self.db, self.settings.clone()),
+                    owner = Type::from(bound_super.owner(self.db))
+                        .display_with(self.db, self.settings.clone())
+                )
+            }
+            // TypeIs
+            Type::TypeIs(type_is) => {
+                f.write_str("TypeIs[")?;
+                type_is
+                    .return_type(self.db)
+                    .display_with(self.db, self.settings.clone())
+                    .fmt(f)?;
+                if let Some(name) = type_is.place_name(self.db) {
+                    f.write_str(" @ ")?;
+                    f.write_str(&name)?;
+                }
+                f.write_str("]")
+            }
+            // Type aliases - display the alias name, not its value
+            Type::TypeAlias(alias) => {
+                // Get the qualified name of the type alias
+                if let Some(definition) = alias.definition(self.db) {
+                    let scope = definition.scope(self.db);
+                    let file = scope.file(self.db);
+                    if let Some(module) = file_to_module(self.db, file) {
+                        write!(f, "{}.{}", module.name(self.db), alias.name(self.db))
+                    } else {
+                        f.write_str(alias.name(self.db))
+                    }
+                } else {
+                    f.write_str(alias.name(self.db))
+                }
+            }
         }
     }
 }
 
 impl QualifiedDisplayType<'_> {
-    fn qualified_representation(self, class: ClassLiteral) -> String {
+    fn qualified_representation(&self, class: ClassLiteral) -> String {
         let body_scope = class.body_scope(self.db);
         let file = body_scope.file(self.db);
         let module_ast = parsed_module(self.db, file).load(self.db);
         let index = semantic_index(self.db, file);
         let file_scope_id = body_scope.file_scope_id(self.db);
 
-        let mut name_parts = vec![self.ty.representation(self.db, self.settings).to_string()];
+        let mut name_parts = vec![class.name(self.db).as_str().to_string()];
 
         // Skip itself
         for (ancestor_file_scope_id, ancestor_scope) in index.ancestor_scopes(file_scope_id).skip(1)
@@ -620,12 +909,12 @@ impl QualifiedDisplayType<'_> {
             match ancestor_scope.kind() {
                 ScopeKind::Class => {
                     if let Some(class_def) = node.as_class() {
-                        name_parts.push(class_def.name.as_str().to_string());
+                        name_parts.push(class_def.node(&module_ast).name.as_str().to_string());
                     }
                 }
                 ScopeKind::Function => {
                     if let Some(function_def) = node.as_function() {
-                        name_parts.push(function_def.name.as_str().to_string());
+                        name_parts.push(function_def.node(&module_ast).name.as_str().to_string());
                     }
                 }
                 _ => {}
@@ -1320,6 +1609,7 @@ impl Display for DisplayGenericContext<'_> {
 struct DisplayQualifiedGenericContext<'db> {
     generic_context: &'db GenericContext<'db>,
     db: &'db dyn Db,
+    settings: &'db DisplaySettings<'db>,
 }
 
 impl Display for DisplayQualifiedGenericContext<'_> {
@@ -1327,7 +1617,6 @@ impl Display for DisplayQualifiedGenericContext<'_> {
         let variables = self.generic_context.variables(self.db);
 
         let non_implicit_variables: Vec<_> = variables
-            .iter()
             .filter(|bound_typevar| !bound_typevar.typevar(self.db).is_self(self.db))
             .collect();
 
@@ -1345,7 +1634,11 @@ impl Display for DisplayQualifiedGenericContext<'_> {
             f.write_str(typevar.name(self.db))?;
             match typevar.bound_or_constraints(self.db) {
                 Some(TypeVarBoundOrConstraints::UpperBound(bound)) => {
-                    write!(f, ": {}", bound.qualified_display(self.db))?;
+                    write!(
+                        f,
+                        ": {}",
+                        bound.display_with(self.db, self.settings.clone())
+                    )?;
                 }
                 Some(TypeVarBoundOrConstraints::Constraints(constraints)) => {
                     f.write_str(": (")?;
@@ -1353,14 +1646,20 @@ impl Display for DisplayQualifiedGenericContext<'_> {
                         if cidx > 0 {
                             f.write_str(", ")?;
                         }
-                        constraint.qualified_display(self.db).fmt(f)?;
+                        constraint
+                            .display_with(self.db, self.settings.clone())
+                            .fmt(f)?;
                     }
                     f.write_char(')')?;
                 }
                 None => {}
             }
             if let Some(default_type) = bound_typevar.default_type(self.db) {
-                write!(f, " = {}", default_type.qualified_display(self.db))?;
+                write!(
+                    f,
+                    " = {}",
+                    default_type.display_with(self.db, self.settings.clone())
+                )?;
             }
         }
         f.write_char(']')
@@ -1378,6 +1677,7 @@ impl Display for DisplayOptionalQualifiedGenericContext<'_> {
             DisplayQualifiedGenericContext {
                 generic_context,
                 db: self.db,
+                settings: &DisplaySettings::default().fully_qualified(),
             }
             .fmt(f)
         } else {
@@ -1502,27 +1802,15 @@ impl Display for DisplayCallableTypeQualified<'_> {
                     if let Some(name) = param.display_name() {
                         f.write_str(&name)?;
                         if let Some(annotated_type) = param.annotated_type() {
-                            write!(
-                                f,
-                                ": {}",
-                                annotated_type.qualified_display_in_context(
-                                    self.db,
-                                    signature.generic_context.as_ref()
-                                )
-                            )?;
+                            write!(f, ": {}", annotated_type.display(self.db,))?;
                         }
                     } else if let Some(ty) = param.annotated_type() {
-                        ty.qualified_display_in_context(
-                            self.db,
-                            signature.generic_context.as_ref(),
-                        )
-                        .fmt(f)?;
+                        ty.display(self.db).fmt(f)?;
                     }
                 }
                 f.write_str(") -> ")?;
                 if let Some(ret) = signature.return_ty {
-                    ret.qualified_display_in_context(self.db, signature.generic_context.as_ref())
-                        .fmt(f)
+                    ret.display(self.db).fmt(f)
                 } else {
                     f.write_str("Unknown")
                 }
@@ -2626,12 +2914,9 @@ mod tests {
     }
 
     mod qualified_display {
-        use crate::SemanticModel;
-        use crate::db::tests::{TestDbBuilder, setup_db};
-        use crate::types::{CallableType, KnownClass, Type};
-        use ruff_db::files::system_path_to_file;
-        use ruff_db::parsed::parsed_module;
-        use std::fmt::Debug;
+        use crate::DisplaySettings;
+        use crate::db::tests::setup_db;
+        use crate::types::{KnownClass, Type};
 
         #[test]
         fn none() {
@@ -2639,7 +2924,7 @@ mod tests {
             assert_eq!(
                 KnownClass::NoneType
                     .to_instance(&db)
-                    .qualified_display(&db)
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
                     .to_string(),
                 "None"
             );
@@ -2649,30 +2934,32 @@ mod tests {
         fn literals() {
             let db = setup_db();
             assert_eq!(
-                Type::IntLiteral(1).qualified_display(&db).to_string(),
+                Type::IntLiteral(1)
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
                 "typing.Literal[1]"
             );
             assert_eq!(
                 Type::BooleanLiteral(true)
-                    .qualified_display(&db)
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
                     .to_string(),
                 "typing.Literal[True]"
             );
             assert_eq!(
                 Type::BooleanLiteral(false)
-                    .qualified_display(&db)
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
                     .to_string(),
                 "typing.Literal[False]"
             );
             assert_eq!(
                 Type::string_literal(&db, "hello")
-                    .qualified_display(&db)
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
                     .to_string(),
                 r#"typing.Literal["hello"]"#
             );
             assert_eq!(
                 Type::bytes_literal(&db, b"ab")
-                    .qualified_display(&db)
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
                     .to_string(),
                 "typing.Literal[b\"ab\"]"
             );
@@ -2684,8 +2971,9 @@ mod tests {
             let db = setup_db();
             let u = UnionType::from_elements(&db, [Type::IntLiteral(1), Type::IntLiteral(2)]);
             assert_eq!(
-                u.qualified_display(&db).to_string(),
-                "typing.Literal[1] | typing.Literal[2]"
+                u.display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
+                "typing.Literal[1, 2]" // or typing.Literal[1] | typing.Literal[2]
             );
         }
 
@@ -2704,39 +2992,48 @@ mod tests {
                 .add_positive(b)
                 .build();
             assert_eq!(
-                i.qualified_display(&db).to_string(),
+                i.display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
                 "typing.SupportsIndex & builtins.str"
             );
 
             let n = IntersectionBuilder::new(&db).add_negative(b).build();
-            assert_eq!(n.qualified_display(&db).to_string(), "~builtins.str");
+            assert_eq!(
+                n.display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
+                "~builtins.str"
+            );
         }
 
         #[test]
         fn tuples_fixed_and_variadic() {
             use crate::types::KnownClass;
-            use crate::types::tuple::{TupleSpec, TupleType};
+            use crate::types::tuple::TupleType;
             let db = setup_db();
             // Fixed-length tuple: tuple[int, str]
-            let t_fixed = Type::tuple(TupleType::new(
+            let t_fixed = Type::tuple(TupleType::heterogeneous(
                 &db,
-                TupleSpec::from_elements([
+                [
                     KnownClass::Int.to_instance(&db),
                     KnownClass::Str.to_instance(&db),
-                ]),
+                ],
             ));
             assert_eq!(
-                t_fixed.qualified_display(&db).to_string(),
+                t_fixed
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
                 "builtins.tuple[builtins.int, builtins.str]"
             );
 
             // Variadic homogeneous tuple: builtins.tuple[int, ...]
-            let t_var = Type::tuple(TupleType::new(
+            let t_var = Type::tuple(Some(TupleType::homogeneous(
                 &db,
-                &TupleSpec::homogeneous(KnownClass::Int.to_instance(&db)),
-            ));
+                KnownClass::Int.to_instance(&db),
+            )));
             assert_eq!(
-                t_var.qualified_display(&db).to_string(),
+                t_var
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
                 "builtins.tuple[builtins.int, ...]"
             );
         }
@@ -2754,7 +3051,9 @@ mod tests {
             let callable = CallableType::single(&db, sig);
             // Falls back to standard signature display
             assert_eq!(
-                callable.qualified_display(&db).to_string(),
+                callable
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
                 "(x: builtins.int) -> builtins.str"
             );
         }
@@ -2781,7 +3080,8 @@ mod tests {
             let ty = name_expr.inferred_type(&model);
 
             assert_eq!(
-                ty.qualified_display(&db).to_string(),
+                ty.display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
                 "def mod.f(x: builtins.str) -> builtins.int"
             );
         }
@@ -2809,7 +3109,8 @@ mod tests {
             let ty = name_expr.inferred_type(&model);
 
             assert_eq!(
-                ty.qualified_display(&db).to_string(),
+                ty.display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
                 // no need to show the type var scope because the definition is in the display
                 "def mod.f[T: builtins.int](x: T) -> T"
             );
@@ -2840,16 +3141,18 @@ mod tests {
             let ty = name_expr.inferred_type(&model);
 
             // Extract the function signature from the function literal
-            let function = ty
-                .into_function_literal()
-                .expect("expected function literal");
+            let Type::FunctionLiteral(function) = ty else {
+                panic!("expected function literal, got: {ty:?}");
+            };
             let signatures = function.signature(&db);
             let signature = signatures.overloads.as_slice()[0].clone();
 
             let callable = CallableType::single(&db, signature);
 
             assert_eq!(
-                callable.qualified_display(&db).to_string(),
+                callable
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
                 "[T: builtins.int](t: T) -> T"
             );
         }
@@ -2889,17 +3192,213 @@ mod tests {
             let ty = name_expr.inferred_type(&model);
 
             // Extract the function signature from the function literal
-            let function = ty
-                .into_function_literal()
-                .expect("expected function literal");
+            let Type::FunctionLiteral(function) = ty else {
+                panic!("expected function literal, got: {ty:?}");
+            };
             let signatures = function.signature(&db);
             let signature = signatures.overloads.as_slice()[0].clone();
 
             let callable = CallableType::single(&db, signature);
 
             assert_eq!(
-                callable.qualified_display(&db).to_string(),
+                callable
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
                 "[T2: builtins.str](t1: T1@mod.f1, t2: T2) -> Unknown"
+            );
+        }
+
+        #[test]
+        fn dynamic_unknown() {
+            use crate::types::Type;
+            let db = setup_db();
+
+            // Test that Dynamic(Unknown) doesn't cause infinite recursion
+            // when displayed with fully_qualified settings
+            let unknown = Type::unknown();
+            let display = unknown.display_with(&db, DisplaySettings::default().fully_qualified());
+
+            // This should not hang or overflow the stack
+            assert_eq!(display.to_string(), "Unknown");
+        }
+
+        #[test]
+        fn never_type() {
+            use crate::types::Type;
+            let db = setup_db();
+
+            let never = Type::Never;
+            assert_eq!(
+                never
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
+                "typing.Never"
+            );
+        }
+
+        #[test]
+        fn always_truthy_falsy() {
+            use crate::types::Type;
+            let db = setup_db();
+
+            assert_eq!(
+                Type::AlwaysTruthy
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
+                "AlwaysTruthy"
+            );
+            assert_eq!(
+                Type::AlwaysFalsy
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
+                "AlwaysFalsy"
+            );
+        }
+
+        #[test]
+        fn literal_string() {
+            use crate::types::Type;
+            let db = setup_db();
+
+            assert_eq!(
+                Type::LiteralString
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
+                "typing.LiteralString"
+            );
+        }
+
+        #[test]
+        fn module_literal() {
+            use crate::HasType;
+            use crate::db::tests::TestDbBuilder;
+            use ruff_db::files::system_path_to_file;
+            use ruff_db::parsed::parsed_module;
+
+            let db = TestDbBuilder::new()
+                .with_file(&"/src/foo.py", "import bar")
+                .with_file(&"/src/bar.py", "x = 1")
+                .build()
+                .expect("valid TestDb setup");
+
+            let file = system_path_to_file(&db, "/src/foo.py").unwrap();
+            let module = parsed_module(&db, file).load(&db);
+
+            // Get the type of the imported module
+            let import_stmt = module.suite().first().unwrap().as_import_stmt().unwrap();
+            let model = crate::SemanticModel::new(&db, file);
+            let module_ty = import_stmt.names[0].inferred_type(&model);
+
+            assert_eq!(
+                module_ty
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
+                "<module 'bar'>"
+            );
+        }
+
+        #[test]
+        fn type_alias() {
+            use crate::db::tests::TestDbBuilder;
+            use crate::{HasType, SemanticModel};
+            use ruff_db::files::system_path_to_file;
+            use ruff_db::parsed::parsed_module;
+
+            let db = TestDbBuilder::new()
+                .with_file(&"/src/mod.py", "type MyAlias = int\nMyAlias")
+                .build()
+                .expect("valid TestDb setup");
+
+            let file = system_path_to_file(&db, "/src/mod.py").unwrap();
+            let module = parsed_module(&db, file).load(&db);
+
+            let last_stmt = module.suite().last().unwrap().as_expr_stmt().unwrap();
+            let name_expr = last_stmt.value.as_name_expr().unwrap();
+
+            let model = SemanticModel::new(&db, file);
+            let ty = name_expr.inferred_type(&model);
+
+            // When you reference MyAlias, you get a TypeAliasType instance
+            // The qualified display falls back to standard display for KnownInstance types
+            assert_eq!(
+                ty.display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
+                "typing.TypeAliasType"
+            );
+        }
+
+        #[test]
+        fn bound_method() {
+            use crate::db::tests::TestDbBuilder;
+            use crate::{HasType, SemanticModel};
+            use ruff_db::files::system_path_to_file;
+            use ruff_db::parsed::parsed_module;
+
+            let db = TestDbBuilder::new()
+                .with_file(
+                    &"/src/mod.py",
+                    "
+class MyClass:
+    def my_method(self, x: int) -> str:
+        return str(x)
+
+instance = MyClass()
+bound = instance.my_method
+",
+                )
+                .build()
+                .expect("valid TestDb setup");
+
+            let file = system_path_to_file(&db, "/src/mod.py").unwrap();
+            let module = parsed_module(&db, file).load(&db);
+
+            // Get the type of 'bound' - the value is an attribute access (instance.my_method)
+            let last_stmt = module.suite().last().unwrap().as_assign_stmt().unwrap();
+            let attr_expr = last_stmt.value.as_attribute_expr().unwrap();
+
+            let model = SemanticModel::new(&db, file);
+            let ty = attr_expr.inferred_type(&model);
+
+            let display = ty
+                .display_with(&db, DisplaySettings::default().fully_qualified())
+                .to_string();
+
+            // Should display as a bound method with qualified types
+            assert!(display.contains("bound method"));
+            assert!(display.contains("mod.my_method"));
+            assert!(display.contains("builtins.int"));
+            assert!(display.contains("builtins.str"));
+        }
+
+        #[test]
+        fn dataclass_decorator() {
+            use crate::types::Type;
+            let db = setup_db();
+
+            let decorator = Type::DataclassDecorator(
+                crate::types::DataclassParams::default_params(&db),
+            );
+
+            assert_eq!(
+                decorator
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
+                "(builtins.type) -> builtins.type"
+            );
+        }
+
+        #[test]
+        fn special_form() {
+            use crate::types::{SpecialFormType, Type};
+            let db = setup_db();
+
+            let annotated = Type::SpecialForm(SpecialFormType::Annotated);
+
+            assert_eq!(
+                annotated
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
+                "typing.Annotated"
             );
         }
     }

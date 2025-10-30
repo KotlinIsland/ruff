@@ -114,13 +114,13 @@ impl<'db> Definition<'db> {
 
             match ancestor_scope.kind() {
                 ScopeKind::Class => {
-                    if let Some(class_def) = node.as_class(&module) {
-                        name_parts.push(class_def.name.as_str().to_string());
+                    if let Some(class_def) = node.as_class() {
+                        name_parts.push(class_def.node(&module).name.as_str().to_string());
                     }
                 }
                 ScopeKind::Function => {
-                    if let Some(function_def) = node.as_function(&module) {
-                        name_parts.push(function_def.name.as_str().to_string());
+                    if let Some(function_def) = node.as_function() {
+                        name_parts.push(function_def.node(&module).name.as_str().to_string());
                     }
                 }
                 _ => {}

@@ -13,7 +13,7 @@ use ruff_db::source::{line_index, source_text};
 use ruff_python_ast::AnyNodeRef;
 use serde::{Deserialize, Serialize};
 use ty_project::ProjectDatabase;
-use ty_python_semantic::{HasType, SemanticModel};
+use ty_python_semantic::{DisplaySettings, HasType, SemanticModel};
 
 pub(crate) struct ProvideTypeRequestHandler;
 
@@ -72,15 +72,13 @@ impl BackgroundDocumentRequestHandler for ProvideTypeRequestHandler {
             .ranges
             .iter()
             .map(|range| {
-                let range_offset = range
-                    .to_text_range(&source, &line_index, snapshot.encoding());
+                let range_offset = range.to_text_range(&source, &line_index, snapshot.encoding());
 
-                let covering_node = ty_ide::find_node::covering_node(parsed.syntax().into(), range_offset);
-                let mut ancestors = covering_node.ancestors().collect::<Vec<_>>();
-                ancestors.reverse();
-                let node = match ancestors.iter().find(|node| node.is_expression()) {
-                    None => return String::new(),
-                    Some(node) => node,
+                let covering_node =
+                    ty_ide::find_node::covering_node(parsed.syntax().into(), range_offset);
+                let node = match covering_node.find_first(|node| node.is_expression()) {
+                    Ok(found) => found.node(),
+                    Err(_) => return String::new(),
                 };
 
                 let ty = match node {
@@ -120,7 +118,8 @@ impl BackgroundDocumentRequestHandler for ProvideTypeRequestHandler {
                     _ => return String::new(),
                 };
 
-                ty.qualified_display(db).to_string()
+                ty.display_with(db, DisplaySettings::default().fully_qualified())
+                    .to_string()
             })
             .collect();
 
