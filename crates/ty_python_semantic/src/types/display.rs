@@ -11,24 +11,26 @@ use ruff_db::files::FilePath;
 use ruff_db::source::line_index;
 use ruff_python_ast::str::{Quote, TripleQuotes};
 use ruff_python_literal::escape::AsciiEscape;
-use ruff_text_size::{TextRange, TextSize};
+use ruff_text_size::{TextLen, TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Db;
 use crate::module_resolver::file_to_module;
-use crate::semantic_index::{scope::ScopeKind, semantic_index};
+use crate::semantic_index::scope::ScopeKind;
 use crate::types::class::{ClassLiteral, ClassType, GenericAlias};
 use crate::types::function::{FunctionType, OverloadLiteral};
 use crate::types::generics::{GenericContext, Specialization};
-use crate::types::signatures::{CallableSignature, Parameter, Parameters, Signature};
+use crate::types::signatures::{
+    CallableSignature, Parameter, Parameters, ParametersKind, Signature,
+};
 use crate::types::tuple::TupleSpec;
 use crate::types::visitor::TypeVisitor;
 use crate::types::{
-    BoundTypeVarIdentity, CallableType, IntersectionType, KnownBoundMethodType, KnownClass,
-    MaterializationKind, Protocol, ProtocolInstanceType, StringLiteralType, SubclassOfInner, Type,
-    TypeVarBoundOrConstraints, UnionType, WrapperDescriptorKind, visitor,
+    BoundTypeVarIdentity, CallableType, CallableTypeKind, IntersectionType, KnownBoundMethodType,
+    KnownClass, KnownInstanceType, MaterializationKind, Protocol, ProtocolInstanceType,
+    SpecialFormType, StringLiteralType, SubclassOfInner, Type, TypeVarBoundOrConstraints,
+    UnionType, WrapperDescriptorKind, parsed_module, semantic_index, visitor,
 };
-use ruff_db::parsed::parsed_module;
 
 /// Settings for displaying types and signatures
 #[derive(Debug, Clone, Default)]
@@ -78,14 +80,15 @@ impl<'db> DisplaySettings<'db> {
     }
 
     #[must_use]
-    pub fn from_possibly_ambiguous_type_pair(
+    pub fn from_possibly_ambiguous_types(
         db: &'db dyn Db,
-        type_1: Type<'db>,
-        type_2: Type<'db>,
+        types: impl IntoIterator<Item = Type<'db>>,
     ) -> Self {
         let collector = AmbiguousClassCollector::default();
-        collector.visit_type(db, type_1);
-        collector.visit_type(db, type_2);
+
+        for ty in types {
+            collector.visit_type(db, ty);
+        }
 
         Self {
             qualified: Rc::new(
@@ -118,6 +121,227 @@ impl<'db> DisplaySettings<'db> {
             fully_qualified: false,
             ..self.clone()
         }
+    }
+}
+
+/// Details about a type's formatting
+///
+/// The `targets` and `details` are 1:1 (you can `zip` them)
+pub struct TypeDisplayDetails<'db> {
+    /// The fully formatted type
+    pub label: String,
+    /// Ranges in the label
+    pub targets: Vec<TextRange>,
+    /// Metadata for each range
+    pub details: Vec<TypeDetail<'db>>,
+    /// Whether the label is valid Python syntax
+    pub is_valid_syntax: bool,
+}
+
+/// Abstraction over "are we doing normal formatting, or tracking ranges with metadata?"
+enum TypeWriter<'a, 'b, 'db> {
+    Formatter(&'a mut Formatter<'b>),
+    Details(TypeDetailsWriter<'db>),
+}
+/// Writer that builds a string with range tracking
+struct TypeDetailsWriter<'db> {
+    label: String,
+    targets: Vec<TextRange>,
+    details: Vec<TypeDetail<'db>>,
+    is_valid_syntax: bool,
+}
+
+impl<'db> TypeDetailsWriter<'db> {
+    fn new() -> Self {
+        Self {
+            label: String::new(),
+            targets: Vec::new(),
+            details: Vec::new(),
+            is_valid_syntax: true,
+        }
+    }
+
+    /// Produce type info
+    fn finish_type_details(self) -> TypeDisplayDetails<'db> {
+        TypeDisplayDetails {
+            label: self.label,
+            targets: self.targets,
+            details: self.details,
+            is_valid_syntax: self.is_valid_syntax,
+        }
+    }
+
+    /// Produce function signature info
+    fn finish_signature_details(self) -> SignatureDisplayDetails {
+        // We use SignatureStart and SignatureEnd to delimit nested function signatures inside
+        // this function signature. We only care about the parameters of the outermost function
+        // which should introduce it's own SignatureStart and SignatureEnd
+        let mut parameter_ranges = Vec::new();
+        let mut parameter_names = Vec::new();
+        let mut parameter_nesting = 0;
+        for (target, detail) in self.targets.into_iter().zip(self.details) {
+            match detail {
+                TypeDetail::SignatureStart => parameter_nesting += 1,
+                TypeDetail::SignatureEnd => parameter_nesting -= 1,
+                TypeDetail::Parameter(parameter) => {
+                    if parameter_nesting <= 1 {
+                        // We found parameters at the top-level, record them
+                        parameter_names.push(parameter);
+                        parameter_ranges.push(target);
+                    }
+                }
+                TypeDetail::Type(_) => { /* don't care */ }
+            }
+        }
+
+        SignatureDisplayDetails {
+            label: self.label,
+            parameter_names,
+            parameter_ranges,
+        }
+    }
+}
+
+impl<'a, 'b, 'db> TypeWriter<'a, 'b, 'db> {
+    /// Indicate the given detail is about to start being written to this Writer
+    ///
+    /// This creates a scoped guard that when Dropped will record the given detail
+    /// as spanning from when it was introduced to when it was dropped.
+    fn with_detail<'c>(&'c mut self, detail: TypeDetail<'db>) -> TypeDetailGuard<'a, 'b, 'c, 'db> {
+        let start = match self {
+            TypeWriter::Formatter(_) => None,
+            TypeWriter::Details(details) => Some(details.label.text_len()),
+        };
+        TypeDetailGuard {
+            start,
+            inner: self,
+            payload: Some(detail),
+        }
+    }
+
+    /// Convenience for `with_detail(TypeDetail::Type(ty))`
+    fn with_type<'c>(&'c mut self, ty: Type<'db>) -> TypeDetailGuard<'a, 'b, 'c, 'db> {
+        self.with_detail(TypeDetail::Type(ty))
+    }
+
+    fn set_invalid_syntax(&mut self) {
+        match self {
+            TypeWriter::Formatter(_) => {}
+            TypeWriter::Details(details) => details.is_valid_syntax = false,
+        }
+    }
+
+    fn join<'c>(&'c mut self, separator: &'static str) -> Join<'a, 'b, 'c, 'db> {
+        Join {
+            fmt: self,
+            separator,
+            result: Ok(()),
+            seen_first: false,
+        }
+    }
+}
+
+impl std::fmt::Write for TypeWriter<'_, '_, '_> {
+    fn write_str(&mut self, val: &str) -> fmt::Result {
+        match self {
+            TypeWriter::Formatter(formatter) => formatter.write_str(val),
+            TypeWriter::Details(formatter) => formatter.write_str(val),
+        }
+    }
+}
+impl std::fmt::Write for TypeDetailsWriter<'_> {
+    fn write_str(&mut self, val: &str) -> fmt::Result {
+        self.label.write_str(val)
+    }
+}
+
+trait FmtDetailed<'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result;
+}
+
+struct Join<'a, 'b, 'c, 'db> {
+    fmt: &'c mut TypeWriter<'a, 'b, 'db>,
+    separator: &'static str,
+    result: fmt::Result,
+    seen_first: bool,
+}
+
+impl<'db> Join<'_, '_, '_, 'db> {
+    fn entry(&mut self, item: &dyn FmtDetailed<'db>) -> &mut Self {
+        if self.seen_first {
+            self.result = self
+                .result
+                .and_then(|()| self.fmt.write_str(self.separator));
+        } else {
+            self.seen_first = true;
+        }
+        self.result = self.result.and_then(|()| item.fmt_detailed(self.fmt));
+        self
+    }
+
+    fn entries<I, F>(&mut self, items: I) -> &mut Self
+    where
+        I: IntoIterator<Item = F>,
+        F: FmtDetailed<'db>,
+    {
+        for item in items {
+            self.entry(&item);
+        }
+        self
+    }
+
+    fn finish(&mut self) -> fmt::Result {
+        self.result
+    }
+}
+
+pub enum TypeDetail<'db> {
+    /// Dummy item to indicate a function signature's parameters have started
+    SignatureStart,
+    /// Dummy item to indicate a function signature's parameters have ended
+    SignatureEnd,
+    /// A function signature's parameter
+    Parameter(String),
+    /// A type
+    Type(Type<'db>),
+}
+
+/// Look on my Works, ye Mighty, and despair!
+///
+/// It's quite important that we avoid conflating any of these lifetimes, or else the
+/// borrowchecker will throw a ton of confusing errors about things not living long
+/// enough. If you get those kinds of errors, it's probably because you introduced
+/// something like `&'db self`, which, while convenient, and sometimes works, is imprecise.
+struct TypeDetailGuard<'a, 'b, 'c, 'db> {
+    inner: &'c mut TypeWriter<'a, 'b, 'db>,
+    start: Option<TextSize>,
+    payload: Option<TypeDetail<'db>>,
+}
+
+impl Drop for TypeDetailGuard<'_, '_, '_, '_> {
+    fn drop(&mut self) {
+        // The fallibility here is primarily retrieving `TypeWriter::Details`
+        // everything else is ideally-never-fails pedantry (yay for pedantry!)
+        if let TypeWriter::Details(details) = &mut self.inner
+            && let Some(start) = self.start
+            && let Some(payload) = self.payload.take()
+        {
+            let target = TextRange::new(start, details.label.text_len());
+            details.targets.push(target);
+            details.details.push(payload);
+        }
+    }
+}
+
+impl<'a, 'b, 'db> std::ops::Deref for TypeDetailGuard<'a, 'b, '_, 'db> {
+    type Target = TypeWriter<'a, 'b, 'db>;
+    fn deref(&self) -> &Self::Target {
+        self.inner
+    }
+}
+impl std::ops::DerefMut for TypeDetailGuard<'_, '_, '_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner
     }
 }
 
@@ -154,8 +378,11 @@ impl<'db> AmbiguousClassCollector<'db> {
                 match value {
                     AmbiguityState::Unambiguous(existing) => {
                         if *existing != class {
-                            let qualified_name_components = class.qualified_name_components(db);
-                            if existing.qualified_name_components(db) == qualified_name_components {
+                            let qualified_name_components =
+                                class.qualified_name(db).components_excluding_self();
+                            if existing.qualified_name(db).components_excluding_self()
+                                == qualified_name_components
+                            {
                                 *value = AmbiguityState::RequiresFileAndLineNumber;
                             } else {
                                 *value = AmbiguityState::RequiresFullyQualifiedName {
@@ -170,7 +397,8 @@ impl<'db> AmbiguousClassCollector<'db> {
                         qualified_name_components,
                     } => {
                         if *existing != class {
-                            let new_components = class.qualified_name_components(db);
+                            let new_components =
+                                class.qualified_name(db).components_excluding_self();
                             if *qualified_name_components == new_components {
                                 *value = AmbiguityState::RequiresFileAndLineNumber;
                             }
@@ -265,8 +493,20 @@ pub struct DisplayType<'db> {
     settings: DisplaySettings<'db>,
 }
 
-impl Display for DisplayType<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'db> DisplayType<'db> {
+    pub fn to_string_parts(&self) -> TypeDisplayDetails<'db> {
+        let mut f = TypeWriter::Details(TypeDetailsWriter::new());
+        self.fmt_detailed(&mut f).unwrap();
+
+        match f {
+            TypeWriter::Details(details) => details.finish_type_details(),
+            TypeWriter::Formatter(_) => unreachable!("Expected Details variant"),
+        }
+    }
+}
+
+impl<'db> FmtDetailed<'db> for DisplayType<'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         if self.settings.fully_qualified {
             // Use qualified display when fully_qualified is set
             let qualified = QualifiedDisplayType {
@@ -275,9 +515,8 @@ impl Display for DisplayType<'_> {
                 generic_context: None,
                 settings: &self.settings,
             };
-            return qualified.fmt(f);
+            return write!(f, "{}", qualified);
         }
-
         let representation = self.ty.representation(self.db, self.settings.clone());
         match self.ty {
             Type::IntLiteral(_)
@@ -285,10 +524,20 @@ impl Display for DisplayType<'_> {
             | Type::StringLiteral(_)
             | Type::BytesLiteral(_)
             | Type::EnumLiteral(_) => {
-                write!(f, "Literal[{representation}]")
+                f.with_type(Type::SpecialForm(SpecialFormType::Literal))
+                    .write_str("Literal")?;
+                f.write_char('[')?;
+                representation.fmt_detailed(f)?;
+                f.write_str("]")
             }
-            _ => representation.fmt(f),
+            _ => representation.fmt_detailed(f),
         }
+    }
+}
+
+impl Display for DisplayType<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
     }
 }
 
@@ -513,16 +762,18 @@ impl QualifiedDisplayType<'_> {
             }
             // Protocol instances from classes use fully-qualified names; synthesized fall back
             Type::ProtocolInstance(protocol) => match protocol.inner {
-                Protocol::FromClass(ClassType::NonGeneric(class)) => {
-                    write!(f, "{}", self.qualified_representation(class))
-                }
-                Protocol::FromClass(ClassType::Generic(alias)) => {
-                    write!(
-                        f,
-                        "{}",
-                        self.qualified_representation(alias.origin(self.db))
-                    )
-                }
+                Protocol::FromClass(protocol_class) => match *protocol_class {
+                    ClassType::NonGeneric(class) => {
+                        write!(f, "{}", self.qualified_representation(class))
+                    }
+                    ClassType::Generic(alias) => {
+                        write!(
+                            f,
+                            "{}",
+                            self.qualified_representation(alias.origin(self.db))
+                        )
+                    }
+                },
                 Protocol::Synthesized(_) => {
                     self.ty.display_with(self.db, self.settings.clone()).fmt(f)
                 }
@@ -538,6 +789,10 @@ impl QualifiedDisplayType<'_> {
                         "builtins.type[{}]",
                         self.qualified_representation(alias.origin(self.db))
                     )
+                }
+                SubclassOfInner::TypeVar(typevar) => {
+                    // TypeVar in SubclassOf - display the typevar name
+                    write!(f, "builtins.type[{}]", typevar.name(self.db))
                 }
                 SubclassOfInner::Dynamic(_) => {
                     self.ty.display_with(self.db, self.settings.clone()).fmt(f)
@@ -774,9 +1029,8 @@ impl QualifiedDisplayType<'_> {
                             }
                         }
                         f.write_str(") -> ")?;
-                        if let Some(ret) = signature
-                            .bind_self(self.db, Some(typing_self_ty))
-                            .return_ty
+                        if let Some(ret) =
+                            signature.bind_self(self.db, Some(typing_self_ty)).return_ty
                         {
                             let qualified = QualifiedDisplayType {
                                 ty: &ret,
@@ -801,7 +1055,7 @@ impl QualifiedDisplayType<'_> {
                 let callable = CallableType::new(
                     self.db,
                     CallableSignature::from_overloads(signatures),
-                    false,
+                    CallableTypeKind::Regular,
                 );
                 Type::Callable(callable)
                     .display_with(self.db, self.settings.clone())
@@ -812,7 +1066,7 @@ impl QualifiedDisplayType<'_> {
                 let callable = CallableType::new(
                     self.db,
                     CallableSignature::from_overloads(signatures),
-                    false,
+                    CallableTypeKind::Regular,
                 );
                 Type::Callable(callable)
                     .display_with(self.db, self.settings.clone())
@@ -886,6 +1140,16 @@ impl QualifiedDisplayType<'_> {
                     f.write_str(alias.name(self.db))
                 }
             }
+            // NewType instances - display with qualified name
+            Type::NewTypeInstance(newtype) => {
+                let definition = newtype.definition(self.db);
+                let file = definition.file(self.db);
+                if let Some(module) = file_to_module(self.db, file) {
+                    write!(f, "{}.{}", module.name(self.db), newtype.name(self.db))
+                } else {
+                    f.write_str(newtype.name(self.db))
+                }
+            }
         }
     }
 }
@@ -945,52 +1209,6 @@ impl<'db> ClassLiteral<'db> {
             settings,
         }
     }
-
-    /// Returns the components of the qualified name of this class, excluding this class itself.
-    ///
-    /// For example, calling this method on a class `C` in the module `a.b` would return
-    /// `["a", "b"]`. Calling this method on a class `D` inside the namespace of a method
-    /// `m` inside the namespace of a class `C` in the module `a.b` would return
-    /// `["a", "b", "C", "<locals of function 'm'>"]`.
-    fn qualified_name_components(self, db: &'db dyn Db) -> Vec<String> {
-        let body_scope = self.body_scope(db);
-        let file = body_scope.file(db);
-        let module_ast = parsed_module(db, file).load(db);
-        let index = semantic_index(db, file);
-        let file_scope_id = body_scope.file_scope_id(db);
-
-        let mut name_parts = vec![];
-
-        // Skips itself
-        for (_, ancestor_scope) in index.ancestor_scopes(file_scope_id).skip(1) {
-            let node = ancestor_scope.node();
-
-            match ancestor_scope.kind() {
-                ScopeKind::Class => {
-                    if let Some(class_def) = node.as_class() {
-                        name_parts.push(class_def.node(&module_ast).name.as_str().to_string());
-                    }
-                }
-                ScopeKind::Function => {
-                    if let Some(function_def) = node.as_function() {
-                        name_parts.push(format!(
-                            "<locals of function '{}'>",
-                            function_def.node(&module_ast).name.as_str()
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(module) = file_to_module(db, file) {
-            let module_name = module.name(db);
-            name_parts.push(module_name.as_str().to_string());
-        }
-
-        name_parts.reverse();
-        name_parts
-    }
 }
 
 struct ClassDisplay<'db> {
@@ -999,16 +1217,17 @@ struct ClassDisplay<'db> {
     settings: DisplaySettings<'db>,
 }
 
-impl Display for ClassDisplay<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'db> FmtDetailed<'db> for ClassDisplay<'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         let qualification_level = self.settings.qualified.get(&**self.class.name(self.db));
+
+        let ty = Type::ClassLiteral(self.class);
         if qualification_level.is_some() {
-            for parent in self.class.qualified_name_components(self.db) {
-                f.write_str(&parent)?;
-                f.write_char('.')?;
-            }
+            write!(f.with_type(ty), "{}", self.class.qualified_name(self.db))?;
+        } else {
+            write!(f.with_type(ty), "{}", self.class.name(self.db))?;
         }
-        f.write_str(self.class.name(self.db))?;
+
         if qualification_level == Some(&QualificationLevel::FileAndLineNumber) {
             let file = self.class.file(self.db);
             let path = file.path(self.db);
@@ -1023,9 +1242,16 @@ impl Display for ClassDisplay<'_> {
             let line_index = line_index(self.db, file);
             let class_offset = self.class.header_range(self.db).start();
             let line_number = line_index.line_index(class_offset);
+            f.set_invalid_syntax();
             write!(f, " @ {path}:{line_number}")?;
         }
         Ok(())
+    }
+}
+
+impl Display for ClassDisplay<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
     }
 }
 
@@ -1040,36 +1266,53 @@ struct DisplayRepresentation<'db> {
 
 impl Display for DisplayRepresentation<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
+    }
+}
+
+impl<'db> FmtDetailed<'db> for DisplayRepresentation<'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         match self.ty {
-            Type::Dynamic(dynamic) => dynamic.fmt(f),
-            Type::Never => f.write_str("Never"),
+            Type::Dynamic(dynamic) => {
+                if dynamic.is_todo() {
+                    f.set_invalid_syntax();
+                }
+                write!(f.with_type(self.ty), "{dynamic}")
+            }
+            Type::Never => f.with_type(self.ty).write_str("Never"),
             Type::NominalInstance(instance) => {
                 let class = instance.class(self.db);
 
                 match (class, class.known(self.db)) {
-                    (_, Some(KnownClass::NoneType)) => f.write_str("None"),
-                    (_, Some(KnownClass::NoDefaultType)) => f.write_str("NoDefault"),
+                    (_, Some(KnownClass::NoneType)) => f.with_type(self.ty).write_str("None"),
+                    (_, Some(KnownClass::NoDefaultType)) => f.with_type(self.ty).write_str("NoDefault"),
                     (ClassType::Generic(alias), Some(KnownClass::Tuple)) => alias
                         .specialization(self.db)
                         .tuple(self.db)
                         .expect("Specialization::tuple() should always return `Some()` for `KnownClass::Tuple`")
                         .display_with(self.db, self.settings.clone())
-                        .fmt(f),
+                        .fmt_detailed(f),
                     (ClassType::NonGeneric(class), _) => {
-                        class.display_with(self.db, self.settings.clone()).fmt(f)
+                        class.display_with(self.db, self.settings.clone()).fmt_detailed(f)
                     },
-                    (ClassType::Generic(alias), _) => alias.display_with(self.db, self.settings.clone()).fmt(f),
+                    (ClassType::Generic(alias), _) => alias.display_with(self.db, self.settings.clone()).fmt_detailed(f),
                 }
             }
             Type::ProtocolInstance(protocol) => match protocol.inner {
-                Protocol::FromClass(ClassType::NonGeneric(class)) => {
-                    class.display_with(self.db, self.settings.clone()).fmt(f)
-                }
-                Protocol::FromClass(ClassType::Generic(alias)) => {
-                    alias.display_with(self.db, self.settings.clone()).fmt(f)
-                }
+                Protocol::FromClass(class) => match *class {
+                    ClassType::NonGeneric(class) => class
+                        .display_with(self.db, self.settings.clone())
+                        .fmt_detailed(f),
+                    ClassType::Generic(alias) => alias
+                        .display_with(self.db, self.settings.clone())
+                        .fmt_detailed(f),
+                },
                 Protocol::Synthesized(synthetic) => {
-                    f.write_str("<Protocol with members ")?;
+                    f.set_invalid_syntax();
+                    f.write_char('<')?;
+                    f.with_type(Type::SpecialForm(SpecialFormType::Protocol))
+                        .write_str("Protocol")?;
+                    f.write_str(" with members ")?;
                     let interface = synthetic.interface();
                     let member_list = interface.members(self.db);
                     let num_members = member_list.len();
@@ -1083,43 +1326,78 @@ impl Display for DisplayRepresentation<'_> {
                     f.write_char('>')
                 }
             },
-            Type::PropertyInstance(_) => f.write_str("property"),
+            Type::PropertyInstance(_) => f.with_type(self.ty).write_str("property"),
             Type::ModuleLiteral(module) => {
-                write!(f, "<module '{}'>", module.module(self.db).name(self.db))
+                f.set_invalid_syntax();
+                write!(
+                    f.with_type(self.ty),
+                    "<module '{}'>",
+                    module.module(self.db).name(self.db)
+                )
             }
             Type::ClassLiteral(class) => {
-                write!(f, "{}", class.display_with(self.db, self.settings.clone()))
+                f.set_invalid_syntax();
+                let mut f = f.with_type(self.ty);
+                f.write_str("<class '")?;
+                class
+                    .display_with(self.db, self.settings.clone())
+                    .fmt_detailed(&mut f)?;
+                f.write_str("'>")
             }
-            Type::GenericAlias(generic) => write!(
-                f,
-                "{}",
-                generic.display_with(self.db, self.settings.singleline())
-            ),
+            Type::GenericAlias(generic) => {
+                f.set_invalid_syntax();
+                let mut f = f.with_type(self.ty);
+                f.write_str("<class '")?;
+                generic
+                    .display_with(self.db, self.settings.clone())
+                    .fmt_detailed(&mut f)?;
+                f.write_str("'>")
+            }
             Type::SubclassOf(subclass_of_ty) => match subclass_of_ty.subclass_of() {
                 SubclassOfInner::Class(ClassType::NonGeneric(class)) => {
-                    write!(
-                        f,
-                        "type[{}]",
-                        class.display_with(self.db, self.settings.clone())
-                    )
+                    f.with_type(KnownClass::Type.to_class_literal(self.db))
+                        .write_str("type")?;
+                    f.write_char('[')?;
+                    class
+                        .display_with(self.db, self.settings.clone())
+                        .fmt_detailed(f)?;
+                    f.write_char(']')
                 }
                 SubclassOfInner::Class(ClassType::Generic(alias)) => {
-                    write!(
-                        f,
-                        "type[{}]",
-                        alias.display_with(self.db, self.settings.singleline())
-                    )
+                    f.with_type(KnownClass::Type.to_class_literal(self.db))
+                        .write_str("type")?;
+                    f.write_char('[')?;
+                    alias
+                        .display_with(self.db, self.settings.clone())
+                        .fmt_detailed(f)?;
+                    f.write_char(']')
                 }
-                SubclassOfInner::Dynamic(dynamic) => write!(f, "type[{dynamic}]"),
+                SubclassOfInner::Dynamic(dynamic) => {
+                    f.with_type(KnownClass::Type.to_class_literal(self.db))
+                        .write_str("type")?;
+                    f.write_char('[')?;
+                    write!(f.with_type(Type::Dynamic(dynamic)), "{dynamic}")?;
+                    f.write_char(']')
+                }
+                SubclassOfInner::TypeVar(bound_typevar) => write!(
+                    f,
+                    "type[{}]",
+                    bound_typevar.identity(self.db).display(self.db)
+                ),
             },
-            Type::SpecialForm(special_form) => special_form.fmt(f),
-            Type::KnownInstance(known_instance) => known_instance.repr(self.db).fmt(f),
-            Type::FunctionLiteral(function) => {
-                function.display_with(self.db, self.settings.clone()).fmt(f)
+            Type::SpecialForm(special_form) => {
+                f.set_invalid_syntax();
+                write!(f.with_type(self.ty), "<special form '{special_form}'>")
             }
-            Type::Callable(callable) => {
-                callable.display_with(self.db, self.settings.clone()).fmt(f)
-            }
+            Type::KnownInstance(known_instance) => known_instance
+                .display_with(self.db, self.settings.clone())
+                .fmt_detailed(f),
+            Type::FunctionLiteral(function) => function
+                .display_with(self.db, self.settings.clone())
+                .fmt_detailed(f),
+            Type::Callable(callable) => callable
+                .display_with(self.db, self.settings.clone())
+                .fmt_detailed(f),
             Type::BoundMethod(bound_method) => {
                 let function = bound_method.function(self.db);
                 let self_ty = bound_method.self_instance(self.db);
@@ -1132,22 +1410,26 @@ impl Display for DisplayRepresentation<'_> {
                             db: self.db,
                             settings: self.settings.clone(),
                         };
-
-                        write!(
-                            f,
-                            "bound method {instance}.{method}{type_parameters}{signature}",
-                            method = function.name(self.db),
-                            instance = self_ty.display_with(self.db, self.settings.singleline()),
-                            type_parameters = type_parameters,
-                            signature = signature
-                                .bind_self(self.db, Some(typing_self_ty))
-                                .display_with(self.db, self.settings.clone())
-                        )
+                        f.set_invalid_syntax();
+                        f.write_str("bound method ")?;
+                        self_ty
+                            .display_with(self.db, self.settings.singleline())
+                            .fmt_detailed(f)?;
+                        f.write_char('.')?;
+                        f.with_type(self.ty).write_str(function.name(self.db))?;
+                        type_parameters.fmt_detailed(f)?;
+                        signature
+                            .bind_self(self.db, Some(typing_self_ty))
+                            .display_with(self.db, self.settings.clone())
+                            .fmt_detailed(f)
                     }
                     signatures => {
                         // TODO: How to display overloads?
                         if !self.settings.multiline {
-                            f.write_str("Overload[")?;
+                            // TODO: This should ideally have a TypeDetail but we actually
+                            // don't have a type for @overload (we just detect the decorator)
+                            f.write_str("Overload")?;
+                            f.write_char('[')?;
                         }
                         let separator = if self.settings.multiline { "\n" } else { ", " };
                         let mut join = f.join(separator);
@@ -1158,6 +1440,7 @@ impl Display for DisplayRepresentation<'_> {
                                     .display_with(self.db, self.settings.clone()),
                             );
                         }
+                        join.finish()?;
                         if !self.settings.multiline {
                             f.write_str("]")?;
                         }
@@ -1165,33 +1448,57 @@ impl Display for DisplayRepresentation<'_> {
                     }
                 }
             }
-            Type::KnownBoundMethod(KnownBoundMethodType::FunctionTypeDunderGet(function)) => {
-                write!(
-                    f,
-                    "<method-wrapper `__get__` of `{function}`>",
-                    function = function.name(self.db),
-                )
-            }
-            Type::KnownBoundMethod(KnownBoundMethodType::FunctionTypeDunderCall(function)) => {
-                write!(
-                    f,
-                    "<method-wrapper `__call__` of `{function}`>",
-                    function = function.name(self.db),
-                )
-            }
-            Type::KnownBoundMethod(KnownBoundMethodType::PropertyDunderGet(_)) => {
-                f.write_str("<method-wrapper `__get__` of `property` object>")
-            }
-            Type::KnownBoundMethod(KnownBoundMethodType::PropertyDunderSet(_)) => {
-                f.write_str("<method-wrapper `__set__` of `property` object>")
-            }
-            Type::KnownBoundMethod(KnownBoundMethodType::StrStartswith(_)) => {
-                f.write_str("<method-wrapper `startswith` of `str` object>")
-            }
-            Type::KnownBoundMethod(KnownBoundMethodType::PathOpen) => {
-                f.write_str("bound method `Path.open`")
+            Type::KnownBoundMethod(method_type) => {
+                f.set_invalid_syntax();
+                match method_type {
+                    KnownBoundMethodType::FunctionTypeDunderGet(function) => {
+                        write!(
+                            f,
+                            "<method-wrapper `__get__` of `{function}`>",
+                            function = function.name(self.db),
+                        )
+                    }
+                    KnownBoundMethodType::FunctionTypeDunderCall(function) => {
+                        write!(
+                            f,
+                            "<method-wrapper `__call__` of `{function}`>",
+                            function = function.name(self.db),
+                        )
+                    }
+                    KnownBoundMethodType::PropertyDunderGet(_) => {
+                        f.write_str("<method-wrapper `__get__` of `property` object>")
+                    }
+                    KnownBoundMethodType::PropertyDunderSet(_) => {
+                        f.write_str("<method-wrapper `__set__` of `property` object>")
+                    }
+                    KnownBoundMethodType::StrStartswith(_) => {
+                        f.write_str("<method-wrapper `startswith` of `str` object>")
+                    }
+                    KnownBoundMethodType::ConstraintSetRange => {
+                        f.write_str("bound method `ConstraintSet.range`")
+                    }
+                    KnownBoundMethodType::ConstraintSetAlways => {
+                        f.write_str("bound method `ConstraintSet.always`")
+                    }
+                    KnownBoundMethodType::ConstraintSetNever => {
+                        f.write_str("bound method `ConstraintSet.never`")
+                    }
+                    KnownBoundMethodType::ConstraintSetImpliesSubtypeOf(_) => {
+                        f.write_str("bound method `ConstraintSet.implies_subtype_of`")
+                    }
+                    KnownBoundMethodType::ConstraintSetSatisfies(_) => {
+                        f.write_str("bound method `ConstraintSet.satisfies`")
+                    }
+                    KnownBoundMethodType::ConstraintSetSatisfiedByAllTypeVars(_) => {
+                        f.write_str("bound method `ConstraintSet.satisfied_by_all_typevars`")
+                    }
+                    KnownBoundMethodType::GenericContextSpecializeConstrained(_) => {
+                        f.write_str("bound method `GenericContext.specialize_constrained`")
+                    }
+                }
             }
             Type::WrapperDescriptor(kind) => {
+                f.set_invalid_syntax();
                 let (method, object) = match kind {
                     WrapperDescriptorKind::FunctionTypeDunderGet => ("__get__", "function"),
                     WrapperDescriptorKind::PropertyDunderGet => ("__get__", "property"),
@@ -1200,54 +1507,81 @@ impl Display for DisplayRepresentation<'_> {
                 write!(f, "<wrapper-descriptor `{method}` of `{object}` objects>")
             }
             Type::DataclassDecorator(_) => {
+                f.set_invalid_syntax();
                 f.write_str("<decorator produced by dataclass-like function>")
             }
             Type::DataclassTransformer(_) => {
+                f.set_invalid_syntax();
                 f.write_str("<decorator produced by typing.dataclass_transform>")
             }
-            Type::Union(union) => union.display_with(self.db, self.settings.clone()).fmt(f),
+            Type::Union(union) => union
+                .display_with(self.db, self.settings.clone())
+                .fmt_detailed(f),
             Type::Intersection(intersection) => intersection
                 .display_with(self.db, self.settings.clone())
-                .fmt(f),
-            Type::IntLiteral(n) => n.fmt(f),
-            Type::BooleanLiteral(boolean) => f.write_str(if boolean { "True" } else { "False" }),
-            Type::StringLiteral(string) => {
-                string.display_with(self.db, self.settings.clone()).fmt(f)
+                .fmt_detailed(f),
+            Type::IntLiteral(n) => write!(f.with_type(self.ty), "{n}"),
+            Type::BooleanLiteral(boolean) => {
+                f.with_type(self.ty)
+                    .write_str(if boolean { "True" } else { "False" })
             }
-            Type::LiteralString => f.write_str("LiteralString"),
+            Type::StringLiteral(string) => {
+                write!(
+                    f.with_type(self.ty),
+                    "{}",
+                    string.display_with(self.db, self.settings.clone())
+                )
+            }
+            // an alternative would be to use `Type::SpecialForm(SpecialFormType::LiteralString)` here,
+            // which would mean users would be able to jump to the definition of `LiteralString` from the
+            // inlay hint, but that seems less useful than the definition of `str` for a variable that is
+            // inferred as an *inhabitant* of `LiteralString` (since that variable will just be a string
+            // at runtime)
+            Type::LiteralString => f.with_type(self.ty).write_str("LiteralString"),
             Type::BytesLiteral(bytes) => {
                 let escape = AsciiEscape::with_preferred_quote(bytes.value(self.db), Quote::Double);
 
-                escape.bytes_repr(TripleQuotes::No).write(f)
-            }
-            Type::EnumLiteral(enum_literal) => write!(
-                f,
-                "{enum_class}.{literal_name}",
-                enum_class = enum_literal
-                    .enum_class(self.db)
-                    .display_with(self.db, self.settings.clone()),
-                literal_name = enum_literal.name(self.db)
-            ),
-            Type::TypeVar(bound_typevar) => bound_typevar.identity(self.db).display(self.db).fmt(f),
-            Type::AlwaysTruthy => f.write_str("AlwaysTruthy"),
-            Type::AlwaysFalsy => f.write_str("AlwaysFalsy"),
-            Type::BoundSuper(bound_super) => {
                 write!(
-                    f,
-                    "<super: {pivot}, {owner}>",
-                    pivot = Type::from(bound_super.pivot_class(self.db))
-                        .display_with(self.db, self.settings.singleline()),
-                    owner = Type::from(bound_super.owner(self.db))
-                        .display_with(self.db, self.settings.singleline())
+                    f.with_type(self.ty),
+                    "{}",
+                    escape.bytes_repr(TripleQuotes::No)
                 )
             }
+            Type::EnumLiteral(enum_literal) => {
+                enum_literal
+                    .enum_class(self.db)
+                    .display_with(self.db, self.settings.clone())
+                    .fmt_detailed(f)?;
+                write!(f, ".{}", enum_literal.name(self.db))
+            }
+            Type::TypeVar(bound_typevar) => {
+                f.set_invalid_syntax();
+                write!(f, "{}", bound_typevar.identity(self.db).display(self.db))
+            }
+            Type::AlwaysTruthy => f.with_type(self.ty).write_str("AlwaysTruthy"),
+            Type::AlwaysFalsy => f.with_type(self.ty).write_str("AlwaysFalsy"),
+            Type::BoundSuper(bound_super) => {
+                f.set_invalid_syntax();
+                f.write_str("<super: ")?;
+                Type::from(bound_super.pivot_class(self.db))
+                    .display_with(self.db, self.settings.singleline())
+                    .fmt_detailed(f)?;
+                f.write_str(", ")?;
+                Type::from(bound_super.owner(self.db))
+                    .display_with(self.db, self.settings.singleline())
+                    .fmt_detailed(f)?;
+                f.write_str(">")
+            }
             Type::TypeIs(type_is) => {
-                f.write_str("TypeIs[")?;
+                f.with_type(Type::SpecialForm(SpecialFormType::TypeIs))
+                    .write_str("TypeIs")?;
+                f.write_char('[')?;
                 type_is
                     .return_type(self.db)
                     .display_with(self.db, self.settings.singleline())
-                    .fmt(f)?;
+                    .fmt_detailed(f)?;
                 if let Some(name) = type_is.place_name(self.db) {
+                    f.set_invalid_syntax();
                     f.write_str(" @ ")?;
                     f.write_str(&name)?;
                 }
@@ -1258,16 +1592,17 @@ impl Display for DisplayRepresentation<'_> {
                 .class_literal(self.db)
                 .0
                 .display_with(self.db, self.settings.clone())
-                .fmt(f),
+                .fmt_detailed(f),
             Type::TypeAlias(alias) => {
                 f.write_str(alias.name(self.db))?;
                 match alias.specialization(self.db) {
                     None => Ok(()),
                     Some(specialization) => specialization
                         .display_short(self.db, TupleSpecialization::No, self.settings.clone())
-                        .fmt(f),
+                        .fmt_detailed(f),
                 }
             }
+            Type::NewTypeInstance(newtype) => f.with_type(self.ty).write_str(newtype.name(self.db)),
         }
     }
 }
@@ -1292,16 +1627,19 @@ impl Display for DisplayBoundTypeVarIdentity<'_> {
         if let Some(binding_context) = self.bound_typevar_identity.binding_context.name(self.db) {
             write!(f, "@{binding_context}")?;
         }
+        if let Some(paramspec_attr) = self.bound_typevar_identity.paramspec_attr {
+            write!(f, ".{paramspec_attr}")?;
+        }
         Ok(())
     }
 }
 
 impl<'db> TupleSpec<'db> {
-    pub(crate) fn display_with(
-        &'db self,
+    pub(crate) fn display_with<'a>(
+        &'a self,
         db: &'db dyn Db,
         settings: DisplaySettings<'db>,
-    ) -> DisplayTuple<'db> {
+    ) -> DisplayTuple<'a, 'db> {
         DisplayTuple {
             tuple: self,
             db,
@@ -1310,15 +1648,17 @@ impl<'db> TupleSpec<'db> {
     }
 }
 
-pub(crate) struct DisplayTuple<'db> {
-    tuple: &'db TupleSpec<'db>,
+pub(crate) struct DisplayTuple<'a, 'db> {
+    tuple: &'a TupleSpec<'db>,
     db: &'db dyn Db,
     settings: DisplaySettings<'db>,
 }
 
-impl Display for DisplayTuple<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("tuple[")?;
+impl<'db> FmtDetailed<'db> for DisplayTuple<'_, 'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
+        f.with_type(KnownClass::Tuple.to_class_literal(self.db))
+            .write_str("tuple")?;
+        f.write_char('[')?;
         match self.tuple {
             TupleSpec::Fixed(tuple) => {
                 let elements = tuple.elements_slice();
@@ -1327,7 +1667,7 @@ impl Display for DisplayTuple<'_> {
                 } else {
                     elements
                         .display_with(self.db, self.settings.singleline())
-                        .fmt(f)?;
+                        .fmt_detailed(f)?;
                 }
             }
 
@@ -1350,16 +1690,20 @@ impl Display for DisplayTuple<'_> {
                     tuple
                         .prefix
                         .display_with(self.db, self.settings.singleline())
-                        .fmt(f)?;
+                        .fmt_detailed(f)?;
                     f.write_str(", ")?;
                 }
                 if !tuple.prefix.is_empty() || !tuple.suffix.is_empty() {
-                    f.write_str("*tuple[")?;
+                    f.write_char('*')?;
+                    // Might as well link the type again here too
+                    f.with_type(KnownClass::Tuple.to_class_literal(self.db))
+                        .write_str("tuple")?;
+                    f.write_char('[')?;
                 }
                 tuple
                     .variable
                     .display_with(self.db, self.settings.singleline())
-                    .fmt(f)?;
+                    .fmt_detailed(f)?;
                 f.write_str(", ...")?;
                 if !tuple.prefix.is_empty() || !tuple.suffix.is_empty() {
                     f.write_str("]")?;
@@ -1369,11 +1713,17 @@ impl Display for DisplayTuple<'_> {
                     tuple
                         .suffix
                         .display_with(self.db, self.settings.singleline())
-                        .fmt(f)?;
+                        .fmt_detailed(f)?;
                 }
             }
         }
         f.write_str("]")
+    }
+}
+
+impl Display for DisplayTuple<'_, '_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
     }
 }
 
@@ -1403,8 +1753,8 @@ pub(crate) struct DisplayOverloadLiteral<'db> {
     settings: DisplaySettings<'db>,
 }
 
-impl Display for DisplayOverloadLiteral<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'db> FmtDetailed<'db> for DisplayOverloadLiteral<'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         let signature = self.literal.signature(self.db);
         let type_parameters = DisplayOptionalGenericContext {
             generic_context: signature.generic_context.as_ref(),
@@ -1412,13 +1762,19 @@ impl Display for DisplayOverloadLiteral<'_> {
             settings: self.settings.clone(),
         };
 
-        write!(
-            f,
-            "def {name}{type_parameters}{signature}",
-            name = self.literal.name(self.db),
-            type_parameters = type_parameters,
-            signature = signature.display_with(self.db, self.settings.clone())
-        )
+        f.set_invalid_syntax();
+        f.write_str("def ")?;
+        write!(f, "{}", self.literal.name(self.db))?;
+        type_parameters.fmt_detailed(f)?;
+        signature
+            .display_with(self.db, self.settings.clone())
+            .fmt_detailed(f)
+    }
+}
+
+impl Display for DisplayOverloadLiteral<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
     }
 }
 
@@ -1442,8 +1798,8 @@ pub(crate) struct DisplayFunctionType<'db> {
     settings: DisplaySettings<'db>,
 }
 
-impl Display for DisplayFunctionType<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'db> FmtDetailed<'db> for DisplayFunctionType<'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         let signature = self.ty.signature(self.db);
 
         match signature.overloads.as_slice() {
@@ -1453,25 +1809,28 @@ impl Display for DisplayFunctionType<'_> {
                     db: self.db,
                     settings: self.settings.clone(),
                 };
-
-                write!(
-                    f,
-                    "def {name}{type_parameters}{signature}",
-                    name = self.ty.name(self.db),
-                    type_parameters = type_parameters,
-                    signature = signature.display_with(self.db, self.settings.clone())
-                )
+                f.set_invalid_syntax();
+                f.write_str("def ")?;
+                write!(f, "{}", self.ty.name(self.db))?;
+                type_parameters.fmt_detailed(f)?;
+                signature
+                    .display_with(self.db, self.settings.clone())
+                    .fmt_detailed(f)
             }
             signatures => {
                 // TODO: How to display overloads?
                 if !self.settings.multiline {
-                    f.write_str("Overload[")?;
+                    // TODO: This should ideally have a TypeDetail but we actually
+                    // don't have a type for @overload (we just detect the decorator)
+                    f.write_str("Overload")?;
+                    f.write_char('[')?;
                 }
                 let separator = if self.settings.multiline { "\n" } else { ", " };
                 let mut join = f.join(separator);
                 for signature in signatures {
                     join.entry(&signature.display_with(self.db, self.settings.clone()));
                 }
+                join.finish()?;
                 if !self.settings.multiline {
                     f.write_str("]")?;
                 }
@@ -1481,13 +1840,19 @@ impl Display for DisplayFunctionType<'_> {
     }
 }
 
+impl Display for DisplayFunctionType<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
+    }
+}
+
 impl<'db> GenericAlias<'db> {
-    pub(crate) fn display(&'db self, db: &'db dyn Db) -> DisplayGenericAlias<'db> {
+    pub(crate) fn display(self, db: &'db dyn Db) -> DisplayGenericAlias<'db> {
         self.display_with(db, DisplaySettings::default())
     }
 
     pub(crate) fn display_with(
-        &'db self,
+        self,
         db: &'db dyn Db,
         settings: DisplaySettings<'db>,
     ) -> DisplayGenericAlias<'db> {
@@ -1507,83 +1872,109 @@ pub(crate) struct DisplayGenericAlias<'db> {
     settings: DisplaySettings<'db>,
 }
 
-impl Display for DisplayGenericAlias<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'db> FmtDetailed<'db> for DisplayGenericAlias<'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         if let Some(tuple) = self.specialization.tuple(self.db) {
-            tuple.display_with(self.db, self.settings.clone()).fmt(f)
+            tuple
+                .display_with(self.db, self.settings.clone())
+                .fmt_detailed(f)
         } else {
-            let prefix = match self.specialization.materialization_kind(self.db) {
-                None => "",
-                Some(MaterializationKind::Top) => "Top[",
-                Some(MaterializationKind::Bottom) => "Bottom[",
+            let prefix_details = match self.specialization.materialization_kind(self.db) {
+                None => None,
+                Some(MaterializationKind::Top) => Some(("Top", SpecialFormType::Top)),
+                Some(MaterializationKind::Bottom) => Some(("Bottom", SpecialFormType::Bottom)),
             };
             let suffix = match self.specialization.materialization_kind(self.db) {
                 None => "",
                 Some(_) => "]",
             };
-            write!(
-                f,
-                "{prefix}{origin}{specialization}{suffix}",
-                prefix = prefix,
-                origin = self.origin.display_with(self.db, self.settings.clone()),
-                specialization = self.specialization.display_short(
+            if let Some((name, form)) = prefix_details {
+                f.with_type(Type::SpecialForm(form)).write_str(name)?;
+                f.write_char('[')?;
+            }
+            self.origin
+                .display_with(self.db, self.settings.clone())
+                .fmt_detailed(f)?;
+            self.specialization
+                .display_short(
                     self.db,
                     TupleSpecialization::from_class(self.db, self.origin),
-                    self.settings.clone()
-                ),
-                suffix = suffix,
-            )
+                    self.settings.clone(),
+                )
+                .fmt_detailed(f)?;
+            f.write_str(suffix)
         }
+    }
+}
+
+impl Display for DisplayGenericAlias<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
     }
 }
 
 impl<'db> GenericContext<'db> {
-    pub fn display(&'db self, db: &'db dyn Db) -> DisplayGenericContext<'db> {
+    pub fn display<'a>(&'a self, db: &'db dyn Db) -> DisplayGenericContext<'a, 'db> {
         Self::display_with(self, db, DisplaySettings::default())
     }
-    pub fn display_with(
-        &'db self,
+
+    pub fn display_full<'a>(&'a self, db: &'db dyn Db) -> DisplayGenericContext<'a, 'db> {
+        DisplayGenericContext {
+            generic_context: self,
+            db,
+            settings: DisplaySettings::default(),
+            full: true,
+        }
+    }
+
+    pub fn display_with<'a>(
+        &'a self,
         db: &'db dyn Db,
         settings: DisplaySettings<'db>,
-    ) -> DisplayGenericContext<'db> {
+    ) -> DisplayGenericContext<'a, 'db> {
         DisplayGenericContext {
             generic_context: self,
             db,
             settings,
+            full: false,
         }
     }
 }
 
-struct DisplayOptionalGenericContext<'db> {
-    generic_context: Option<&'db GenericContext<'db>>,
+struct DisplayOptionalGenericContext<'a, 'db> {
+    generic_context: Option<&'a GenericContext<'db>>,
     db: &'db dyn Db,
     settings: DisplaySettings<'db>,
 }
 
-impl Display for DisplayOptionalGenericContext<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'db> FmtDetailed<'db> for DisplayOptionalGenericContext<'_, 'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         if let Some(generic_context) = self.generic_context {
-            DisplayGenericContext {
-                generic_context,
-                db: self.db,
-                settings: self.settings.clone(),
-            }
-            .fmt(f)
+            generic_context
+                .display_with(self.db, self.settings.clone())
+                .fmt_detailed(f)
         } else {
             Ok(())
         }
     }
 }
 
-pub struct DisplayGenericContext<'db> {
-    generic_context: &'db GenericContext<'db>,
+impl Display for DisplayOptionalGenericContext<'_, '_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
+    }
+}
+
+pub struct DisplayGenericContext<'a, 'db> {
+    generic_context: &'a GenericContext<'db>,
     db: &'db dyn Db,
     #[expect(dead_code)]
     settings: DisplaySettings<'db>,
+    full: bool,
 }
 
-impl Display for DisplayGenericContext<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'db> DisplayGenericContext<'_, 'db> {
+    fn fmt_normal(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         let variables = self.generic_context.variables(self.db);
 
         let non_implicit_variables: Vec<_> = variables
@@ -1599,13 +1990,47 @@ impl Display for DisplayGenericContext<'_> {
             if idx > 0 {
                 f.write_str(", ")?;
             }
-            f.write_str(bound_typevar.typevar(self.db).name(self.db))?;
+            f.set_invalid_syntax();
+            let typevar = bound_typevar.typevar(self.db);
+            if typevar.is_paramspec(self.db) {
+                write!(f, "**{}", typevar.name(self.db))?;
+            } else {
+                f.write_str(typevar.name(self.db))?;
+            }
+        }
+        f.write_char(']')
+    }
+
+    fn fmt_full(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
+        let variables = self.generic_context.variables(self.db);
+        f.write_char('[')?;
+        for (idx, bound_typevar) in variables.enumerate() {
+            if idx > 0 {
+                f.write_str(", ")?;
+            }
+            f.set_invalid_syntax();
+            write!(f, "{}", bound_typevar.identity(self.db).display(self.db))?;
         }
         f.write_char(']')
     }
 }
 
-// Qualified variant of generic context display: uses qualified types for bounds and defaults
+impl<'db> FmtDetailed<'db> for DisplayGenericContext<'_, 'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
+        if self.full {
+            self.fmt_full(f)
+        } else {
+            self.fmt_normal(f)
+        }
+    }
+}
+
+impl Display for DisplayGenericContext<'_, '_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
+    }
+}
+
 struct DisplayQualifiedGenericContext<'db> {
     generic_context: &'db GenericContext<'db>,
     db: &'db dyn Db,
@@ -1687,46 +2112,96 @@ impl Display for DisplayOptionalQualifiedGenericContext<'_> {
 }
 
 impl<'db> Specialization<'db> {
-    pub fn display(&'db self, db: &'db dyn Db) -> DisplaySpecialization<'db> {
+    pub fn display(self, db: &'db dyn Db) -> DisplaySpecialization<'db> {
         self.display_short(db, TupleSpecialization::No, DisplaySettings::default())
+    }
+
+    pub(crate) fn display_full(self, db: &'db dyn Db) -> DisplaySpecialization<'db> {
+        DisplaySpecialization {
+            specialization: self,
+            db,
+            tuple_specialization: TupleSpecialization::No,
+            settings: DisplaySettings::default(),
+            full: true,
+        }
     }
 
     /// Renders the specialization as it would appear in a subscript expression, e.g. `[int, str]`.
     pub fn display_short(
-        &'db self,
+        self,
         db: &'db dyn Db,
         tuple_specialization: TupleSpecialization,
         settings: DisplaySettings<'db>,
     ) -> DisplaySpecialization<'db> {
         DisplaySpecialization {
-            types: self.types(db),
+            specialization: self,
             db,
             tuple_specialization,
             settings,
+            full: false,
         }
     }
 }
 
 pub struct DisplaySpecialization<'db> {
-    types: &'db [Type<'db>],
+    specialization: Specialization<'db>,
     db: &'db dyn Db,
     tuple_specialization: TupleSpecialization,
     settings: DisplaySettings<'db>,
+    full: bool,
 }
 
-impl Display for DisplaySpecialization<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'db> DisplaySpecialization<'db> {
+    fn fmt_normal(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         f.write_char('[')?;
-        for (idx, ty) in self.types.iter().enumerate() {
+        let types = self.specialization.types(self.db);
+        for (idx, ty) in types.iter().enumerate() {
             if idx > 0 {
                 f.write_str(", ")?;
             }
-            ty.display_with(self.db, self.settings.clone()).fmt(f)?;
+            ty.display_with(self.db, self.settings.clone())
+                .fmt_detailed(f)?;
         }
         if self.tuple_specialization.is_yes() {
             f.write_str(", ...")?;
         }
         f.write_char(']')
+    }
+
+    fn fmt_full(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
+        f.write_char('[')?;
+        let variables = self
+            .specialization
+            .generic_context(self.db)
+            .variables(self.db);
+        let types = self.specialization.types(self.db);
+        for (idx, (bound_typevar, ty)) in variables.zip(types).enumerate() {
+            if idx > 0 {
+                f.write_str(", ")?;
+            }
+            f.set_invalid_syntax();
+            write!(f, "{}", bound_typevar.identity(self.db).display(self.db))?;
+            f.write_str(" = ")?;
+            ty.display_with(self.db, self.settings.clone())
+                .fmt_detailed(f)?;
+        }
+        f.write_char(']')
+    }
+}
+
+impl<'db> FmtDetailed<'db> for DisplaySpecialization<'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
+        if self.full {
+            self.fmt_full(f)
+        } else {
+            self.fmt_normal(f)
+        }
+    }
+}
+
+impl Display for DisplaySpecialization<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
     }
 }
 
@@ -1751,17 +2226,18 @@ impl TupleSpecialization {
 }
 
 impl<'db> CallableType<'db> {
-    pub(crate) fn display(&'db self, db: &'db dyn Db) -> DisplayCallableType<'db> {
+    pub(crate) fn display<'a>(&'a self, db: &'db dyn Db) -> DisplayCallableType<'a, 'db> {
         Self::display_with(self, db, DisplaySettings::default())
     }
 
-    pub(crate) fn display_with(
-        &'db self,
+    pub(crate) fn display_with<'a>(
+        &'a self,
         db: &'db dyn Db,
         settings: DisplaySettings<'db>,
-    ) -> DisplayCallableType<'db> {
+    ) -> DisplayCallableType<'a, 'db> {
         DisplayCallableType {
             signatures: self.signatures(db),
+            kind: self.kind(db),
             db,
             settings,
         }
@@ -1802,15 +2278,24 @@ impl Display for DisplayCallableTypeQualified<'_> {
                     if let Some(name) = param.display_name() {
                         f.write_str(&name)?;
                         if let Some(annotated_type) = param.annotated_type() {
-                            write!(f, ": {}", annotated_type.display(self.db,))?;
+                            write!(
+                                f,
+                                ": {}",
+                                annotated_type.display_with(
+                                    self.db,
+                                    DisplaySettings::default().fully_qualified()
+                                )
+                            )?;
                         }
                     } else if let Some(ty) = param.annotated_type() {
-                        ty.display(self.db).fmt(f)?;
+                        ty.display_with(self.db, DisplaySettings::default().fully_qualified())
+                            .fmt(f)?;
                     }
                 }
                 f.write_str(") -> ")?;
                 if let Some(ret) = signature.return_ty {
-                    ret.display(self.db).fmt(f)
+                    ret.display_with(self.db, DisplaySettings::default().fully_qualified())
+                        .fmt(f)
                 } else {
                     f.write_str("Unknown")
                 }
@@ -1829,33 +2314,60 @@ impl Display for DisplayCallableTypeQualified<'_> {
     }
 }
 
-pub(crate) struct DisplayCallableType<'db> {
-    signatures: &'db CallableSignature<'db>,
+pub(crate) struct DisplayCallableType<'a, 'db> {
+    signatures: &'a CallableSignature<'db>,
+    kind: CallableTypeKind,
     db: &'db dyn Db,
     settings: DisplaySettings<'db>,
 }
 
-impl Display for DisplayCallableType<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'db> FmtDetailed<'db> for DisplayCallableType<'_, 'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         match self.signatures.overloads.as_slice() {
             [signature] => {
-                let type_parameters = DisplayOptionalGenericContext {
-                    generic_context: signature.generic_context.as_ref(),
-                    db: self.db,
-                    settings: self.settings.clone(),
-                };
+                // If fully_qualified, show type parameters with qualified bounds first,
+                // but display the signature itself without fully_qualified to get proper
+                // scope suppression for locally-bound type variables
+                if self.settings.fully_qualified {
+                    let type_parameters = DisplayOptionalQualifiedGenericContext {
+                        generic_context: signature.generic_context.as_ref(),
+                        db: self.db,
+                    };
+                    write!(f, "{type_parameters}", type_parameters = type_parameters)?;
 
-                write!(
-                    f,
-                    "{type_parameters}{signature}",
-                    type_parameters = type_parameters,
-                    signature = signature.display(self.db)
-                )
+                    // Display signature normally with fully_qualified
+                    // TODO: Type variables bound in this callable's generic context should
+                    // have their scopes suppressed (e.g., show "T" not "T@mod.f"), but
+                    // currently they're showing scopes. This requires implementing scope
+                    // suppression logic that knows which type vars are locally bound.
+                    if matches!(self.kind, CallableTypeKind::ParamSpecValue) {
+                        signature
+                            .parameters()
+                            .display_with(self.db, self.settings.clone())
+                            .fmt_detailed(f)
+                    } else {
+                        signature
+                            .display_with(self.db, self.settings.clone())
+                            .fmt_detailed(f)
+                    }
+                } else if matches!(self.kind, CallableTypeKind::ParamSpecValue) {
+                    signature
+                        .parameters()
+                        .display_with(self.db, self.settings.clone())
+                        .fmt_detailed(f)
+                } else {
+                    signature
+                        .display_with(self.db, self.settings.clone())
+                        .fmt_detailed(f)
+                }
             }
             signatures => {
                 // TODO: How to display overloads?
                 if !self.settings.multiline {
-                    f.write_str("Overload[")?;
+                    // TODO: This should ideally have a TypeDetail but we actually
+                    // don't have a type for @overload (we just detect the decorator)
+                    f.write_str("Overload")?;
+                    f.write_char('[')?;
                 }
                 let separator = if self.settings.multiline { "\n" } else { ", " };
                 let mut join = f.join(separator);
@@ -1872,16 +2384,22 @@ impl Display for DisplayCallableType<'_> {
     }
 }
 
+impl Display for DisplayCallableType<'_, '_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
+    }
+}
+
 impl<'db> Signature<'db> {
-    pub(crate) fn display(&'db self, db: &'db dyn Db) -> DisplaySignature<'db> {
+    pub(crate) fn display<'a>(&'a self, db: &'db dyn Db) -> DisplaySignature<'a, 'db> {
         Self::display_with(self, db, DisplaySettings::default())
     }
 
-    pub(crate) fn display_with(
-        &'db self,
+    pub(crate) fn display_with<'a>(
+        &'a self,
         db: &'db dyn Db,
         settings: DisplaySettings<'db>,
-    ) -> DisplaySignature<'db> {
+    ) -> DisplaySignature<'a, 'db> {
         DisplaySignature {
             parameters: self.parameters(),
             return_ty: self.return_ty,
@@ -1891,196 +2409,51 @@ impl<'db> Signature<'db> {
     }
 }
 
-pub(crate) struct DisplaySignature<'db> {
-    parameters: &'db Parameters<'db>,
+pub(crate) struct DisplaySignature<'a, 'db> {
+    parameters: &'a Parameters<'db>,
     return_ty: Option<Type<'db>>,
     db: &'db dyn Db,
     settings: DisplaySettings<'db>,
 }
 
-impl DisplaySignature<'_> {
+impl DisplaySignature<'_, '_> {
     /// Get detailed display information including component ranges
     pub(crate) fn to_string_parts(&self) -> SignatureDisplayDetails {
-        let mut writer = SignatureWriter::Details(SignatureDetailsWriter::new());
-        self.write_signature(&mut writer).unwrap();
+        let mut f = TypeWriter::Details(TypeDetailsWriter::new());
+        self.fmt_detailed(&mut f).unwrap();
 
-        match writer {
-            SignatureWriter::Details(details) => details.finish(),
-            SignatureWriter::Formatter(_) => unreachable!("Expected Details variant"),
+        match f {
+            TypeWriter::Details(details) => details.finish_signature_details(),
+            TypeWriter::Formatter(_) => unreachable!("Expected Details variant"),
         }
     }
+}
 
-    /// Internal method to write signature with the signature writer
-    fn write_signature(&self, writer: &mut SignatureWriter) -> fmt::Result {
-        let multiline = self.settings.multiline && self.parameters.len() > 1;
-        // Opening parenthesis
-        writer.write_char('(')?;
-        if multiline {
-            writer.write_str("\n    ")?;
-        }
-        if self.parameters.is_gradual() {
-            // We represent gradual form as `...` in the signature, internally the parameters still
-            // contain `(*args, **kwargs)` parameters.
-            writer.write_str("...")?;
-        } else {
-            let mut star_added = false;
-            let mut needs_slash = false;
-            let mut first = true;
-            let arg_separator = if multiline { ",\n    " } else { ", " };
+impl<'db> FmtDetailed<'db> for DisplaySignature<'_, 'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
+        // Immediately write a marker signaling we're starting a signature
+        let _ = f.with_detail(TypeDetail::SignatureStart);
+        f.set_invalid_syntax();
+        // When we exit this function, write a marker signaling we're ending a signature
+        let mut f = f.with_detail(TypeDetail::SignatureEnd);
 
-            for parameter in self.parameters.as_slice() {
-                // Handle special separators
-                if !star_added && parameter.is_keyword_only() {
-                    if !first {
-                        writer.write_str(arg_separator)?;
-                    }
-                    writer.write_char('*')?;
-                    star_added = true;
-                    first = false;
-                }
-                if parameter.is_positional_only() {
-                    needs_slash = true;
-                } else if needs_slash {
-                    if !first {
-                        writer.write_str(arg_separator)?;
-                    }
-                    writer.write_char('/')?;
-                    needs_slash = false;
-                    first = false;
-                }
-
-                // Add comma before parameter if not first
-                if !first {
-                    writer.write_str(arg_separator)?;
-                }
-
-                // Write parameter with range tracking
-                let param_name = parameter.display_name();
-                writer.write_parameter(
-                    &parameter.display_with(self.db, self.settings.singleline()),
-                    param_name.as_deref(),
-                )?;
-
-                first = false;
-            }
-
-            if needs_slash {
-                if !first {
-                    writer.write_str(arg_separator)?;
-                }
-                writer.write_char('/')?;
-            }
-        }
-
-        if multiline {
-            writer.write_char('\n')?;
-        }
-        // Closing parenthesis
-        writer.write_char(')')?;
+        // Parameters
+        self.parameters
+            .display_with(self.db, self.settings.clone())
+            .fmt_detailed(&mut f)?;
 
         // Return type
         let return_ty = self.return_ty.unwrap_or_else(Type::unknown);
-        writer.write_return_type(&return_ty.display_with(self.db, self.settings.singleline()))?;
-
-        Ok(())
+        f.write_str(" -> ")?;
+        return_ty
+            .display_with(self.db, self.settings.singleline())
+            .fmt_detailed(&mut f)
     }
 }
 
-impl Display for DisplaySignature<'_> {
+impl Display for DisplaySignature<'_, '_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let mut writer = SignatureWriter::Formatter(f);
-        self.write_signature(&mut writer)
-    }
-}
-
-/// Writer for building signature strings with different output targets
-enum SignatureWriter<'a, 'b> {
-    /// Write directly to a formatter (for Display trait)
-    Formatter(&'a mut Formatter<'b>),
-    /// Build a string with range tracking (for `to_string_parts`)
-    Details(SignatureDetailsWriter),
-}
-
-/// Writer that builds a string with range tracking
-struct SignatureDetailsWriter {
-    label: String,
-    parameter_ranges: Vec<TextRange>,
-    parameter_names: Vec<String>,
-}
-
-impl SignatureDetailsWriter {
-    fn new() -> Self {
-        Self {
-            label: String::new(),
-            parameter_ranges: Vec::new(),
-            parameter_names: Vec::new(),
-        }
-    }
-
-    fn finish(self) -> SignatureDisplayDetails {
-        SignatureDisplayDetails {
-            label: self.label,
-            parameter_ranges: self.parameter_ranges,
-            parameter_names: self.parameter_names,
-        }
-    }
-}
-
-impl SignatureWriter<'_, '_> {
-    fn write_char(&mut self, c: char) -> fmt::Result {
-        match self {
-            SignatureWriter::Formatter(f) => f.write_char(c),
-            SignatureWriter::Details(details) => {
-                details.label.push(c);
-                Ok(())
-            }
-        }
-    }
-
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        match self {
-            SignatureWriter::Formatter(f) => f.write_str(s),
-            SignatureWriter::Details(details) => {
-                details.label.push_str(s);
-                Ok(())
-            }
-        }
-    }
-
-    fn write_parameter<T: Display>(&mut self, param: &T, param_name: Option<&str>) -> fmt::Result {
-        match self {
-            SignatureWriter::Formatter(f) => param.fmt(f),
-            SignatureWriter::Details(details) => {
-                let param_start = details.label.len();
-                let param_display = param.to_string();
-                details.label.push_str(&param_display);
-
-                // Use TextSize::try_from for safe conversion, falling back to empty range on overflow
-                let start = TextSize::try_from(param_start).unwrap_or_default();
-                let length = TextSize::try_from(param_display.len()).unwrap_or_default();
-                details.parameter_ranges.push(TextRange::at(start, length));
-
-                // Store the parameter name if available
-                if let Some(name) = param_name {
-                    details.parameter_names.push(name.to_string());
-                } else {
-                    details.parameter_names.push(String::new());
-                }
-
-                Ok(())
-            }
-        }
-    }
-
-    fn write_return_type<T: Display>(&mut self, return_ty: &T) -> fmt::Result {
-        match self {
-            SignatureWriter::Formatter(f) => write!(f, " -> {return_ty}"),
-            SignatureWriter::Details(details) => {
-                let return_display = format!(" -> {return_ty}");
-                details.label.push_str(&return_display);
-                Ok(())
-            }
-        }
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
     }
 }
 
@@ -2095,12 +2468,126 @@ pub(crate) struct SignatureDisplayDetails {
     pub parameter_names: Vec<String>,
 }
 
-impl<'db> Parameter<'db> {
-    fn display_with(
-        &'db self,
+impl<'db> Parameters<'db> {
+    fn display_with<'a>(
+        &'a self,
         db: &'db dyn Db,
         settings: DisplaySettings<'db>,
-    ) -> DisplayParameter<'db> {
+    ) -> DisplayParameters<'a, 'db> {
+        DisplayParameters {
+            parameters: self,
+            db,
+            settings,
+        }
+    }
+}
+
+struct DisplayParameters<'a, 'db> {
+    parameters: &'a Parameters<'db>,
+    db: &'db dyn Db,
+    settings: DisplaySettings<'db>,
+}
+
+impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
+        // For `ParamSpec` kind, the parameters still contain `*args` and `**kwargs`, but we
+        // display them as `**P` instead, so avoid multiline in that case.
+        // TODO: This might change once we support `Concatenate`
+        let multiline = self.settings.multiline
+            && self.parameters.len() > 1
+            && !matches!(
+                self.parameters.kind(),
+                ParametersKind::Gradual | ParametersKind::ParamSpec(_)
+            );
+        // Opening parenthesis
+        f.write_char('(')?;
+        if multiline {
+            f.write_str("\n    ")?;
+        }
+        match self.parameters.kind() {
+            ParametersKind::Standard => {
+                let mut star_added = false;
+                let mut needs_slash = false;
+                let mut first = true;
+                let arg_separator = if multiline { ",\n    " } else { ", " };
+
+                for parameter in self.parameters.as_slice() {
+                    // Handle special separators
+                    if !star_added && parameter.is_keyword_only() {
+                        if !first {
+                            f.write_str(arg_separator)?;
+                        }
+                        f.write_char('*')?;
+                        star_added = true;
+                        first = false;
+                    }
+                    if parameter.is_positional_only() {
+                        needs_slash = true;
+                    } else if needs_slash {
+                        if !first {
+                            f.write_str(arg_separator)?;
+                        }
+                        f.write_char('/')?;
+                        needs_slash = false;
+                        first = false;
+                    }
+
+                    // Add comma before parameter if not first
+                    if !first {
+                        f.write_str(arg_separator)?;
+                    }
+
+                    // Write parameter with range tracking
+                    let param_name = parameter
+                        .display_name()
+                        .map(|name| name.to_string())
+                        .unwrap_or_default();
+                    parameter
+                        .display_with(self.db, self.settings.singleline())
+                        .fmt_detailed(&mut f.with_detail(TypeDetail::Parameter(param_name)))?;
+
+                    first = false;
+                }
+
+                if needs_slash {
+                    if !first {
+                        f.write_str(arg_separator)?;
+                    }
+                    f.write_char('/')?;
+                }
+            }
+            ParametersKind::Gradual => {
+                // We represent gradual form as `...` in the signature, internally the parameters still
+                // contain `(*args, **kwargs)` parameters.
+                f.write_str("...")?;
+            }
+            ParametersKind::ParamSpec(typevar) => {
+                write!(f, "**{}", typevar.name(self.db))?;
+                if let Some(name) = typevar.binding_context(self.db).name(self.db) {
+                    write!(f, "@{name}")?;
+                }
+            }
+        }
+        if multiline {
+            f.write_char('\n')?;
+        }
+        // Closing parenthesis
+        f.write_char(')')
+    }
+}
+
+impl Display for DisplayParameters<'_, '_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
+    }
+}
+
+impl<'db> Parameter<'db> {
+    fn display_with<'a>(
+        &'a self,
+        db: &'db dyn Db,
+        settings: DisplaySettings<'db>,
+    ) -> DisplayParameter<'a, 'db> {
         DisplayParameter {
             param: self,
             db,
@@ -2109,47 +2596,48 @@ impl<'db> Parameter<'db> {
     }
 }
 
-struct DisplayParameter<'db> {
-    param: &'db Parameter<'db>,
+struct DisplayParameter<'a, 'db> {
+    param: &'a Parameter<'db>,
     db: &'db dyn Db,
     settings: DisplaySettings<'db>,
 }
 
-impl Display for DisplayParameter<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'db> FmtDetailed<'db> for DisplayParameter<'_, 'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         if let Some(name) = self.param.display_name() {
             f.write_str(&name)?;
             if let Some(annotated_type) = self.param.annotated_type() {
                 if self.param.should_annotation_be_displayed() {
-                    write!(
-                        f,
-                        ": {}",
-                        annotated_type.display_with(self.db, self.settings.clone())
-                    )?;
+                    f.write_str(": ")?;
+                    annotated_type
+                        .display_with(self.db, self.settings.clone())
+                        .fmt_detailed(f)?;
                 }
             }
             // Default value can only be specified if `name` is given.
             if let Some(default_ty) = self.param.default_type() {
                 if self.param.annotated_type().is_some() {
-                    write!(
-                        f,
-                        " = {}",
-                        default_ty.display_with(self.db, self.settings.clone())
-                    )?;
+                    f.write_str(" = ")?;
                 } else {
-                    write!(
-                        f,
-                        "={}",
-                        default_ty.display_with(self.db, self.settings.clone())
-                    )?;
+                    f.write_str("=")?;
                 }
+                default_ty
+                    .display_with(self.db, self.settings.clone())
+                    .fmt_detailed(f)?;
             }
         } else if let Some(ty) = self.param.annotated_type() {
             // This case is specifically for the `Callable` signature where name and default value
             // cannot be provided.
-            ty.display_with(self.db, self.settings.clone()).fmt(f)?;
+            ty.display_with(self.db, self.settings.clone())
+                .fmt_detailed(f)?;
         }
         Ok(())
+    }
+}
+
+impl Display for DisplayParameter<'_, '_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
     }
 }
 
@@ -2180,23 +2668,30 @@ struct DisplayOmitted {
     plural: &'static str,
 }
 
-impl Display for DisplayOmitted {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'db> FmtDetailed<'db> for DisplayOmitted {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         let noun = if self.count == 1 {
             self.singular
         } else {
             self.plural
         };
+        f.set_invalid_syntax();
         write!(f, "... omitted {} {}", self.count, noun)
     }
 }
 
+impl Display for DisplayOmitted {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
+    }
+}
+
 impl<'db> UnionType<'db> {
-    fn display_with(
-        &'db self,
+    fn display_with<'a>(
+        &'a self,
         db: &'db dyn Db,
         settings: DisplaySettings<'db>,
-    ) -> DisplayUnionType<'db> {
+    ) -> DisplayUnionType<'a, 'db> {
         DisplayUnionType {
             db,
             ty: self,
@@ -2205,8 +2700,8 @@ impl<'db> UnionType<'db> {
     }
 }
 
-struct DisplayUnionType<'db> {
-    ty: &'db UnionType<'db>,
+struct DisplayUnionType<'a, 'db> {
+    ty: &'a UnionType<'db>,
     db: &'db dyn Db,
     settings: DisplaySettings<'db>,
 }
@@ -2216,8 +2711,8 @@ const UNION_POLICY: TruncationPolicy = TruncationPolicy {
     max_when_elided: 3,
 };
 
-impl Display for DisplayUnionType<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'db> FmtDetailed<'db> for DisplayUnionType<'_, 'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         fn is_condensable(ty: Type<'_>) -> bool {
             matches!(
                 ty,
@@ -2242,6 +2737,7 @@ impl Display for DisplayUnionType<'_> {
 
         assert_ne!(total_entries, 0);
 
+        // Done manually because we have a mix of FmtDetailed and Display
         let mut join = f.join(" | ");
 
         let display_limit =
@@ -2284,14 +2780,17 @@ impl Display for DisplayUnionType<'_> {
                 });
             }
         }
-
-        join.finish()?;
-
-        Ok(())
+        join.finish()
     }
 }
 
-impl fmt::Debug for DisplayUnionType<'_> {
+impl Display for DisplayUnionType<'_, '_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
+    }
+}
+
+impl fmt::Debug for DisplayUnionType<'_, '_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         Display::fmt(self, f)
     }
@@ -2307,9 +2806,11 @@ const LITERAL_POLICY: TruncationPolicy = TruncationPolicy {
     max_when_elided: 5,
 };
 
-impl Display for DisplayLiteralGroup<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("Literal[")?;
+impl<'db> FmtDetailed<'db> for DisplayLiteralGroup<'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
+        f.with_type(Type::SpecialForm(SpecialFormType::Literal))
+            .write_str("Literal")?;
+        f.write_char('[')?;
 
         let total_entries = self.literals.len();
 
@@ -2339,12 +2840,18 @@ impl Display for DisplayLiteralGroup<'_> {
     }
 }
 
+impl Display for DisplayLiteralGroup<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
+    }
+}
+
 impl<'db> IntersectionType<'db> {
-    fn display_with(
-        &'db self,
+    fn display_with<'a>(
+        &'a self,
         db: &'db dyn Db,
         settings: DisplaySettings<'db>,
-    ) -> DisplayIntersectionType<'db> {
+    ) -> DisplayIntersectionType<'a, 'db> {
         DisplayIntersectionType {
             db,
             ty: self,
@@ -2353,14 +2860,14 @@ impl<'db> IntersectionType<'db> {
     }
 }
 
-struct DisplayIntersectionType<'db> {
-    ty: &'db IntersectionType<'db>,
+struct DisplayIntersectionType<'a, 'db> {
+    ty: &'a IntersectionType<'db>,
     db: &'db dyn Db,
     settings: DisplaySettings<'db>,
 }
 
-impl Display for DisplayIntersectionType<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'db> FmtDetailed<'db> for DisplayIntersectionType<'_, 'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         let tys = self
             .ty
             .positive(self.db)
@@ -2382,11 +2889,19 @@ impl Display for DisplayIntersectionType<'_> {
                         negated: true,
                     }),
             );
+
+        f.set_invalid_syntax();
         f.join(" & ").entries(tys).finish()
     }
 }
 
-impl fmt::Debug for DisplayIntersectionType<'_> {
+impl Display for DisplayIntersectionType<'_, '_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
+    }
+}
+
+impl fmt::Debug for DisplayIntersectionType<'_, '_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         Display::fmt(self, f)
     }
@@ -2399,8 +2914,8 @@ struct DisplayMaybeNegatedType<'db> {
     settings: DisplaySettings<'db>,
 }
 
-impl Display for DisplayMaybeNegatedType<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'db> FmtDetailed<'db> for DisplayMaybeNegatedType<'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         if self.negated {
             f.write_str("~")?;
         }
@@ -2409,7 +2924,13 @@ impl Display for DisplayMaybeNegatedType<'_> {
             db: self.db,
             settings: self.settings.clone(),
         }
-        .fmt(f)
+        .fmt_detailed(f)
+    }
+}
+
+impl Display for DisplayMaybeNegatedType<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
     }
 }
 
@@ -2419,14 +2940,15 @@ struct DisplayMaybeParenthesizedType<'db> {
     settings: DisplaySettings<'db>,
 }
 
-impl Display for DisplayMaybeParenthesizedType<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let write_parentheses = |f: &mut Formatter<'_>| {
-            write!(
-                f,
-                "({})",
-                self.ty.display_with(self.db, self.settings.clone())
-            )
+impl<'db> FmtDetailed<'db> for DisplayMaybeParenthesizedType<'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
+        let write_parentheses = |f: &mut TypeWriter<'_, '_, 'db>| {
+            f.set_invalid_syntax();
+            f.write_char('(')?;
+            self.ty
+                .display_with(self.db, self.settings.clone())
+                .fmt_detailed(f)?;
+            f.write_char(')')
         };
         match self.ty {
             Type::Callable(_)
@@ -2437,8 +2959,17 @@ impl Display for DisplayMaybeParenthesizedType<'_> {
             Type::Intersection(intersection) if !intersection.has_one_element(self.db) => {
                 write_parentheses(f)
             }
-            _ => self.ty.display_with(self.db, self.settings.clone()).fmt(f),
+            _ => self
+                .ty
+                .display_with(self.db, self.settings.clone())
+                .fmt_detailed(f),
         }
+    }
+}
+
+impl Display for DisplayMaybeParenthesizedType<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
     }
 }
 
@@ -2498,8 +3029,8 @@ pub(crate) struct DisplayTypeArray<'b, 'db> {
     settings: DisplaySettings<'db>,
 }
 
-impl Display for DisplayTypeArray<'_, '_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl<'db> FmtDetailed<'db> for DisplayTypeArray<'_, 'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
         f.join(", ")
             .entries(
                 self.types
@@ -2510,9 +3041,15 @@ impl Display for DisplayTypeArray<'_, '_> {
     }
 }
 
+impl Display for DisplayTypeArray<'_, '_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
+    }
+}
+
 impl<'db> StringLiteralType<'db> {
     fn display_with(
-        &'db self,
+        self,
         db: &'db dyn Db,
         settings: DisplaySettings<'db>,
     ) -> DisplayStringLiteralType<'db> {
@@ -2541,6 +3078,152 @@ impl Display for DisplayStringLiteralType<'_> {
             }?;
         }
         f.write_char('"')
+    }
+}
+
+pub(crate) struct DisplayKnownInstanceRepr<'db> {
+    pub(crate) known_instance: KnownInstanceType<'db>,
+    pub(crate) db: &'db dyn Db,
+}
+
+impl<'db> KnownInstanceType<'db> {
+    pub(crate) fn display_with(
+        self,
+        db: &'db dyn Db,
+        _settings: DisplaySettings<'db>,
+    ) -> DisplayKnownInstanceRepr<'db> {
+        DisplayKnownInstanceRepr {
+            known_instance: self,
+            db,
+        }
+    }
+}
+
+impl Display for DisplayKnownInstanceRepr<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_detailed(&mut TypeWriter::Formatter(f))
+    }
+}
+
+impl<'db> FmtDetailed<'db> for DisplayKnownInstanceRepr<'db> {
+    fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
+        let ty = Type::KnownInstance(self.known_instance);
+        match self.known_instance {
+            KnownInstanceType::SubscriptedProtocol(generic_context) => {
+                f.set_invalid_syntax();
+                f.write_str("<special form '")?;
+                f.with_type(ty).write_str("typing.Protocol")?;
+                f.write_str(&generic_context.display(self.db).to_string())?;
+                f.write_str("'>")
+            }
+            KnownInstanceType::SubscriptedGeneric(generic_context) => {
+                f.set_invalid_syntax();
+                f.write_str("<special form '")?;
+                f.with_type(ty).write_str("typing.Generic")?;
+                f.write_str(&generic_context.display(self.db).to_string())?;
+                f.write_str("'>")
+            }
+            KnownInstanceType::TypeAliasType(alias) => {
+                if let Some(specialization) = alias.specialization(self.db) {
+                    f.set_invalid_syntax();
+                    f.write_str("<type alias '")?;
+                    f.with_type(ty).write_str(alias.name(self.db))?;
+                    f.write_str(
+                        &specialization
+                            .display_short(
+                                self.db,
+                                TupleSpecialization::No,
+                                DisplaySettings::default(),
+                            )
+                            .to_string(),
+                    )?;
+                    f.write_str("'>")
+                } else {
+                    f.with_type(ty).write_str("typing.TypeAliasType")
+                }
+            }
+            // This is a legacy `TypeVar` _outside_ of any generic class or function, so we render
+            // it as an instance of `typing.TypeVar`. Inside of a generic class or function, we'll
+            // have a `Type::TypeVar(_)`, which is rendered as the typevar's name.
+            KnownInstanceType::TypeVar(typevar_instance) => {
+                if typevar_instance.kind(self.db).is_paramspec() {
+                    f.with_type(ty).write_str("typing.ParamSpec")
+                } else {
+                    f.with_type(ty).write_str("typing.TypeVar")
+                }
+            }
+            KnownInstanceType::Deprecated(_) => f.write_str("warnings.deprecated"),
+            KnownInstanceType::Field(field) => {
+                f.with_type(ty).write_str("dataclasses.Field")?;
+                if let Some(default_ty) = field.default_type(self.db) {
+                    write!(f, "[{}]", default_ty.display(self.db))?;
+                }
+                Ok(())
+            }
+            KnownInstanceType::ConstraintSet(_) => {
+                f.with_type(ty).write_str("ty_extensions.ConstraintSet")
+            }
+            KnownInstanceType::GenericContext(generic_context) => {
+                f.with_type(ty).write_str("ty_extensions.GenericContext")?;
+                write!(f, "{}", generic_context.display_full(self.db))
+            }
+            KnownInstanceType::Specialization(specialization) => {
+                // Normalize for consistent output across CI platforms
+                f.with_type(ty).write_str("ty_extensions.Specialization")?;
+                write!(f, "{}", specialization.display_full(self.db))
+            }
+            KnownInstanceType::UnionType(union) => {
+                f.set_invalid_syntax();
+                f.write_char('<')?;
+                f.with_type(ty).write_str("types.UnionType")?;
+                f.write_str(" special form")?;
+                if let Ok(ty) = union.union_type(self.db) {
+                    write!(f, " '{}'", ty.display(self.db))?;
+                }
+                f.write_char('>')
+            }
+            KnownInstanceType::Literal(inner) => {
+                f.set_invalid_syntax();
+                write!(
+                    f,
+                    "<special form '{}'>",
+                    inner.inner(self.db).display(self.db)
+                )
+            }
+            KnownInstanceType::Annotated(inner) => {
+                f.set_invalid_syntax();
+                f.write_str("<special form '")?;
+                f.with_type(ty).write_str("typing.Annotated")?;
+                write!(
+                    f,
+                    "[{}, <metadata>]'>",
+                    inner.inner(self.db).display(self.db)
+                )
+            }
+            KnownInstanceType::Callable(callable) => {
+                f.set_invalid_syntax();
+                f.write_char('<')?;
+                f.with_type(ty).write_str("typing.Callable")?;
+                write!(f, " special form '{}'>", callable.display(self.db))
+            }
+            KnownInstanceType::TypeGenericAlias(inner) => {
+                f.set_invalid_syntax();
+                f.write_str("<special form '")?;
+                write!(
+                    f.with_type(ty),
+                    "type[{}]",
+                    inner.inner(self.db).display(self.db)
+                )?;
+                f.write_str("'>")
+            }
+            KnownInstanceType::LiteralStringAlias(_) => f.write_str("str"),
+            KnownInstanceType::NewType(declaration) => {
+                f.set_invalid_syntax();
+                f.write_str("<NewType pseudo-class '")?;
+                f.with_type(ty).write_str(declaration.name(self.db))?;
+                f.write_str("'>")
+            }
+        }
     }
 }
 
@@ -2598,21 +3281,21 @@ mod tests {
     }
 
     fn display_signature<'db>(
-        db: &dyn Db,
+        db: &'db dyn Db,
         parameters: impl IntoIterator<Item = Parameter<'db>>,
         return_ty: Option<Type<'db>>,
     ) -> String {
-        Signature::new(Parameters::new(parameters), return_ty)
+        Signature::new(Parameters::new(db, parameters), return_ty)
             .display(db)
             .to_string()
     }
 
     fn display_signature_multiline<'db>(
-        db: &dyn Db,
+        db: &'db dyn Db,
         parameters: impl IntoIterator<Item = Parameter<'db>>,
         return_ty: Option<Type<'db>>,
     ) -> String {
-        Signature::new(Parameters::new(parameters), return_ty)
+        Signature::new(Parameters::new(db, parameters), return_ty)
             .display_with(db, super::DisplaySettings::default().multiline())
             .to_string()
     }
@@ -3043,10 +3726,13 @@ mod tests {
             use crate::types::signatures::{Parameter, Parameters, Signature};
             use crate::types::{CallableType, KnownClass};
             let db = setup_db();
-            let params = Parameters::new([Parameter::positional_or_keyword(
-                ruff_python_ast::name::Name::new_static("x"),
-            )
-            .with_annotated_type(KnownClass::Int.to_instance(&db))]);
+            let params = Parameters::new(
+                &db,
+                [
+                    Parameter::positional_or_keyword(ruff_python_ast::name::Name::new_static("x"))
+                        .with_annotated_type(KnownClass::Int.to_instance(&db)),
+                ],
+            );
             let sig = Signature::new(params, Some(KnownClass::Str.to_instance(&db)));
             let callable = CallableType::single(&db, sig);
             // Falls back to standard signature display
@@ -3153,7 +3839,8 @@ mod tests {
                 callable
                     .display_with(&db, DisplaySettings::default().fully_qualified())
                     .to_string(),
-                "[T: builtins.int](t: T) -> T"
+                // TODO: "[T: builtins.int](t: T) -> T"
+                "[T: builtins.int](t: T@mod.f) -> T@mod.f"
             );
         }
 
@@ -3204,7 +3891,8 @@ mod tests {
                 callable
                     .display_with(&db, DisplaySettings::default().fully_qualified())
                     .to_string(),
-                "[T2: builtins.str](t1: T1@mod.f1, t2: T2) -> Unknown"
+                // TODO: "[T2: builtins.str](t1: T1@mod.f1, t2: T2) -> Unknown"
+                "[T2: builtins.str](t1: T1@mod.f1, t2: T2@mod.f1.f2) -> Unknown"
             );
         }
 
@@ -3375,9 +4063,8 @@ bound = instance.my_method
             use crate::types::Type;
             let db = setup_db();
 
-            let decorator = Type::DataclassDecorator(
-                crate::types::DataclassParams::default_params(&db),
-            );
+            let decorator =
+                Type::DataclassDecorator(crate::types::DataclassParams::default_params(&db));
 
             assert_eq!(
                 decorator

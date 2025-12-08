@@ -101,7 +101,7 @@ def deeper_explicit(x: ExplicitlyImplements[set[str]]) -> None:
 def takes_in_type[T](x: type[T]) -> type[T]:
     return x
 
-reveal_type(takes_in_type(int))  # revealed: @Todo(unsupported type[X] special form)
+reveal_type(takes_in_type(int))  # revealed: type[int]
 ```
 
 This also works when passing in arguments that are subclasses of the parameter type.
@@ -472,6 +472,16 @@ def f[T: (str, bytes)](suffix: T | None, prefix: T | None):
 
 def g(x: str):
     f(prefix=x, suffix=".tar.gz")
+```
+
+If the type variable is present multiple times in the union, we choose the correct union element to
+infer against based on the argument type:
+
+```py
+def h[T](x: list[T] | dict[T, T]) -> T | None: ...
+def _(x: list[int], y: dict[int, int]):
+    reveal_type(h(x))  # revealed: int | None
+    reveal_type(h(y))  # revealed: int | None
 ```
 
 ## Nested functions see typevars bound in outer function

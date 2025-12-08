@@ -44,6 +44,46 @@ type JustComplex = TypeOf[1.0j]
 
 # Constraints
 class ConstraintSet:
+    @staticmethod
+    def range(lower_bound: Any, typevar: Any, upper_bound: Any) -> Self:
+        """
+        Returns a constraint set that requires `typevar` to specialize to a type
+        that is a supertype of `lower_bound` and a subtype of `upper_bound`.
+        """
+
+    @staticmethod
+    def always() -> Self:
+        """Returns a constraint set that is always satisfied"""
+
+    @staticmethod
+    def never() -> Self:
+        """Returns a constraint set that is never satisfied"""
+
+    def implies_subtype_of(self, ty: Any, of: Any) -> Self:
+        """
+        Returns a constraint set that is satisfied when `ty` is a `subtype`_ of
+        `of`, assuming that all of the constraints in `self` hold.
+
+        .. _subtype: https://typing.python.org/en/latest/spec/concepts.html#subtype-supertype-and-type-equivalence
+        """
+
+    def satisfies(self, other: Self) -> Self:
+        """
+        Returns whether this constraint set satisfies another — that is, whether
+        every specialization that satisfies this constraint set also satisfies
+        `other`.
+        """
+
+    def satisfied_by_all_typevars(
+        self, *, inferable: tuple[Any, ...] | None = None
+    ) -> bool:
+        """
+        Returns whether this constraint set is satisfied by all of the typevars
+        that it mentions. You must provide a tuple of the typevars that should
+        be considered `inferable`. All other typevars mentioned in the
+        constraint set will be considered non-inferable.
+        """
+
     def __bool__(self) -> bool: ...
     def __eq__(self, other: ConstraintSet) -> bool: ...
     def __ne__(self, other: ConstraintSet) -> bool: ...
@@ -51,12 +91,22 @@ class ConstraintSet:
     def __or__(self, other: ConstraintSet) -> ConstraintSet: ...
     def __invert__(self) -> ConstraintSet: ...
 
-def range_constraint(
-    lower_bound: Any, typevar: Any, upper_bound: Any
-) -> ConstraintSet: ...
-def negated_range_constraint(
-    lower_bound: Any, typevar: Any, upper_bound: Any
-) -> ConstraintSet: ...
+class GenericContext:
+    """
+    The set of typevars that are bound by a generic class, function, or type
+    alias.
+    """
+
+    def specialize_constrained(
+        self, constraints: ConstraintSet
+    ) -> Specialization | None:
+        """
+        Returns a specialization of this generic context that satisfies the
+        given constraints, or None if the constraints cannot be satisfied.
+        """
+
+class Specialization:
+    """A mapping of typevars to specific types"""
 
 # Predicates on types
 #
@@ -71,15 +121,6 @@ def is_equivalent_to(type_a: Any, type_b: Any) -> ConstraintSet:
 
 def is_subtype_of(ty: Any, of: Any) -> ConstraintSet:
     """Returns a constraint set that is satisfied when `ty` is a `subtype`_ of `of`.
-
-    .. _subtype: https://typing.python.org/en/latest/spec/concepts.html#subtype-supertype-and-type-equivalence
-    """
-
-def is_subtype_of_given(
-    constraints: bool | ConstraintSet, ty: Any, of: Any
-) -> ConstraintSet:
-    """Returns a constraint set that is satisfied when `ty` is a `subtype`_ of `of`,
-    assuming that all of the constraints in `constraints` hold.
 
     .. _subtype: https://typing.python.org/en/latest/spec/concepts.html#subtype-supertype-and-type-equivalence
     """
@@ -104,7 +145,11 @@ def is_single_valued(ty: Any) -> bool:
 
 # Returns the generic context of a type as a tuple of typevars, or `None` if the
 # type is not generic.
-def generic_context(ty: Any) -> Any: ...
+def generic_context(ty: Any) -> GenericContext | None: ...
+
+# Converts a value into a `Callable`, if possible. This is the value equivalent
+# of `CallableTypeOf`, which operates on types.
+def into_callable(ty: Any) -> Any: ...
 
 # Returns the `__all__` names of a module as a tuple of sorted strings, or `None` if
 # either the module does not have `__all__` or it has invalid elements.
