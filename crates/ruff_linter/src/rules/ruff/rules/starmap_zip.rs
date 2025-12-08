@@ -1,7 +1,7 @@
 use ruff_macros::{ViolationMetadata, derive_message_formats};
 use ruff_python_ast::PythonVersion;
+use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{Expr, ExprCall, parenthesize::parenthesized_range};
-use ruff_python_parser::TokenKind;
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::checkers::ast::Checker;
@@ -41,6 +41,7 @@ use crate::{Applicability, Edit, Fix, FixAvailability, Violation};
 /// This rule will emit a diagnostic but not suggest a fix if `map` has been shadowed from its
 /// builtin binding.
 #[derive(ViolationMetadata)]
+#[violation_metadata(stable_since = "0.12.0")]
 pub(crate) struct StarmapZip;
 
 impl Violation for StarmapZip {
