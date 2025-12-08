@@ -1,7 +1,7 @@
+use crate::TestServerBuilder;
 use lsp_types::{Position, Range};
 use ruff_db::system::SystemPath;
 use ty_server::ClientOptions;
-use crate::TestServerBuilder;
 
 #[test]
 fn provide_str_type() -> anyhow::Result<()> {
@@ -22,13 +22,8 @@ def foo() -> C:
         .wait_until_workspaces_are_initialized()?;
 
     server.open_text_document(foo, &foo_content, 1);
-    let provide_type_response = server.provide_type_request(
-        foo,
-        Range::new(
-            Position::new(3, 11),
-            Position::new(3, 14)
-        )
-    )?;
+    let provide_type_response =
+        server.provide_type_request(foo, Range::new(Position::new(3, 11), Position::new(3, 14)))?;
 
     insta::assert_debug_snapshot!(provide_type_response);
 
@@ -56,19 +51,13 @@ b
         .wait_until_workspaces_are_initialized()?;
 
     server.open_text_document(foo, &foo_content, 1);
-    let provide_type_response = server.provide_type_request(
-        foo,
-        Range::new(
-            Position::new(5, 0),
-            Position::new(5, 1)
-        )
-    )?;
+    let provide_type_response =
+        server.provide_type_request(foo, Range::new(Position::new(5, 0), Position::new(5, 1)))?;
 
     insta::assert_debug_snapshot!(provide_type_response);
 
     Ok(())
 }
-
 
 #[test]
 fn provide_generic_class_type() -> anyhow::Result<()> {
@@ -95,13 +84,8 @@ a
         .wait_until_workspaces_are_initialized()?;
 
     server.open_text_document(foo, &foo_content, 1);
-    let provide_type_response = server.provide_type_request(
-        foo,
-        Range::new(
-            Position::new(9, 0),
-            Position::new(9, 1)
-        )
-    )?;
+    let provide_type_response =
+        server.provide_type_request(foo, Range::new(Position::new(9, 0), Position::new(9, 1)))?;
 
     insta::assert_debug_snapshot!(provide_type_response);
 
@@ -125,13 +109,8 @@ a
         .wait_until_workspaces_are_initialized()?;
 
     server.open_text_document(foo, &foo_content, 1);
-    let provide_type_response = server.provide_type_request(
-        foo,
-        Range::new(
-            Position::new(1, 0),
-            Position::new(1, 1)
-        )
-    )?;
+    let provide_type_response =
+        server.provide_type_request(foo, Range::new(Position::new(1, 0), Position::new(1, 1)))?;
 
     insta::assert_debug_snapshot!(provide_type_response);
 
@@ -156,13 +135,8 @@ a()
         .wait_until_workspaces_are_initialized()?;
 
     server.open_text_document(foo, &foo_content, 1);
-    let provide_type_response = server.provide_type_request(
-        foo,
-        Range::new(
-            Position::new(2, 0),
-            Position::new(2, 1)
-        )
-    )?;
+    let provide_type_response =
+        server.provide_type_request(foo, Range::new(Position::new(2, 0), Position::new(2, 1)))?;
 
     insta::assert_debug_snapshot!(provide_type_response);
 
@@ -189,13 +163,8 @@ def a():
         .wait_until_workspaces_are_initialized()?;
 
     server.open_text_document(foo, &foo_content, 1);
-    let provide_type_response = server.provide_type_request(
-        foo,
-        Range::new(
-            Position::new(4, 4),
-            Position::new(4, 5)
-        )
-    )?;
+    let provide_type_response =
+        server.provide_type_request(foo, Range::new(Position::new(4, 4), Position::new(4, 5)))?;
 
     insta::assert_debug_snapshot!(provide_type_response);
 
@@ -220,13 +189,8 @@ class A[T1]:
         .wait_until_workspaces_are_initialized()?;
 
     server.open_text_document(foo, &foo_content, 1);
-    let provide_type_response = server.provide_type_request(
-        foo,
-        Range::new(
-            Position::new(2, 8),
-            Position::new(2, 9)
-        )
-    )?;
+    let provide_type_response =
+        server.provide_type_request(foo, Range::new(Position::new(2, 8), Position::new(2, 9)))?;
 
     insta::assert_debug_snapshot!(provide_type_response);
 
@@ -251,13 +215,8 @@ A
         .wait_until_workspaces_are_initialized()?;
 
     server.open_text_document(foo, &foo_content, 1);
-    let provide_type_response = server.provide_type_request(
-        foo,
-        Range::new(
-            Position::new(2, 0),
-            Position::new(2, 1)
-        )
-    )?;
+    let provide_type_response =
+        server.provide_type_request(foo, Range::new(Position::new(2, 0), Position::new(2, 1)))?;
 
     insta::assert_debug_snapshot!(provide_type_response);
 

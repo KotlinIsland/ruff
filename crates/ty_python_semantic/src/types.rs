@@ -9875,6 +9875,13 @@ impl<'db> BindingContext<'db> {
     fn name(self, db: &'db dyn Db) -> Option<String> {
         self.definition().and_then(|definition| definition.name(db))
     }
+
+    fn fully_qualified_name(self, db: &'db dyn Db) -> Option<String> {
+        match self {
+            BindingContext::Definition(definition) => definition.fully_qualified_name(db),
+            BindingContext::Synthetic => None,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, get_size2::GetSize)]

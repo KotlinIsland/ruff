@@ -19,7 +19,6 @@ pub mod server;
 mod session;
 mod system;
 
-
 pub(crate) const SERVER_NAME: &str = "ty";
 pub(crate) const DIAGNOSTIC_NAME: &str = "ty";
 

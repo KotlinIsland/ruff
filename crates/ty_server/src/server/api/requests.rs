@@ -10,6 +10,7 @@ mod goto_type_definition;
 mod hover;
 mod inlay_hints;
 mod prepare_rename;
+pub mod provide_type;
 mod references;
 mod rename;
 mod selection_range;
@@ -19,7 +20,6 @@ mod shutdown;
 mod signature_help;
 mod workspace_diagnostic;
 mod workspace_symbols;
-pub mod provide_type;
 
 pub(super) use code_action::CodeActionRequestHandler;
 pub(super) use completion::CompletionRequestHandler;
