@@ -1083,7 +1083,7 @@ impl QualifiedDisplayType<'_> {
             }
             // Module literals - qualify with module name
             Type::ModuleLiteral(module) => {
-                write!(f, "<module '{}'>", module.module(self.db).name(self.db))
+                write!(f, "Module[{}]", module.module(self.db).name(self.db))
             }
             // Special forms (like TypeVar, ParamSpec, Annotated) - these have fixed qualified names
             Type::SpecialForm(special_form) => {
@@ -4122,6 +4122,24 @@ bound = instance.my_method
                     .display_with(&db, DisplaySettings::default().fully_qualified())
                     .to_string(),
                 "typing.Annotated"
+            );
+        }
+
+        #[test]
+        fn module_type() {
+            use crate::module_name::ModuleName;
+            use crate::module_resolver::resolve_module_confident;
+
+            let db = setup_db();
+            let module_name = ModuleName::new_static("os").unwrap();
+            let module = resolve_module_confident(&db, &module_name).expect("os module to resolve");
+            let module_literal = Type::module_literal(&db, module.file(&db).unwrap(), module);
+
+            assert_eq!(
+                module_literal
+                    .display_with(&db, DisplaySettings::default().fully_qualified())
+                    .to_string(),
+                "Module[os]"
             );
         }
     }
